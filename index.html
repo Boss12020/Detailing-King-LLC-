@@ -89,40 +89,12 @@
           </ul>
         </div>
 
-        <div class="hero__visual reveal" aria-hidden="true">
+        <div class="hero__visual reveal">
           <div class="hero__card">
-            <svg class="hero__car" viewBox="0 0 400 170">
-              <defs>
-                <linearGradient id="carBody" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0" stop-color="#3a3d44"/>
-                  <stop offset="0.45" stop-color="#16171b"/>
-                  <stop offset="1" stop-color="#050506"/>
-                </linearGradient>
-                <linearGradient id="carShine" x1="0" y1="0" x2="1" y2="0">
-                  <stop offset="0" stop-color="#d4af37" stop-opacity="0"/>
-                  <stop offset="0.5" stop-color="#f3d77a" stop-opacity="0.9"/>
-                  <stop offset="1" stop-color="#d4af37" stop-opacity="0"/>
-                </linearGradient>
-                <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1">
-                  <stop offset="0" stop-color="#5a6270"/>
-                  <stop offset="1" stop-color="#1b1e24"/>
-                </linearGradient>
-              </defs>
-              <ellipse cx="200" cy="150" rx="180" ry="10" fill="#000" opacity="0.55"/>
-              <path d="M28 120 C30 98 48 90 80 86 L130 80 C150 58 180 44 220 44 C262 44 290 58 312 80 L350 86 C372 90 380 102 380 120 L380 128 C380 134 376 138 370 138 L34 138 C30 138 28 134 28 128 Z" fill="url(#carBody)" stroke="#d4af37" stroke-opacity="0.35"/>
-              <path d="M146 80 C164 62 188 54 218 54 C248 54 270 62 290 80 Z" fill="url(#glass)"/>
-              <line x1="216" y1="54" x2="214" y2="80" stroke="#0b0b0d" stroke-width="4"/>
-              <path class="hero__car-shine" d="M60 96 C140 86 260 86 360 96" stroke="url(#carShine)" stroke-width="3" fill="none"/>
-              <circle cx="105" cy="136" r="24" fill="#0b0b0d" stroke="#2b2e34" stroke-width="6"/>
-              <circle cx="105" cy="136" r="10" fill="#8a8f98"/>
-              <circle cx="300" cy="136" r="24" fill="#0b0b0d" stroke="#2b2e34" stroke-width="6"/>
-              <circle cx="300" cy="136" r="10" fill="#8a8f98"/>
-              <rect x="360" y="100" width="16" height="6" rx="3" fill="#f3d77a"/>
-              <rect x="30" y="102" width="12" height="6" rx="3" fill="#b3261e"/>
-            </svg>
-            <div class="hero__sparkle hero__sparkle--1"></div>
-            <div class="hero__sparkle hero__sparkle--2"></div>
-            <div class="hero__sparkle hero__sparkle--3"></div>
+            <img class="hero__photo" src="images/bmw-exterior.jpg" alt="Freshly detailed blue BMW coupe in a driveway with detailing products" width="421" height="438" fetchpriority="high">
+            <div class="hero__sparkle hero__sparkle--1" aria-hidden="true"></div>
+            <div class="hero__sparkle hero__sparkle--2" aria-hidden="true"></div>
+            <div class="hero__sparkle hero__sparkle--3" aria-hidden="true"></div>
             <div class="hero__card-stats">
               <div><strong>5.0★</strong><span>Google Rating</span></div>
               <div><strong>100%</strong><span>Mobile</span></div>
@@ -238,6 +210,55 @@
             </ul>
             <a href="#book" class="btn btn--gold btn--block" data-package="The King's Full Showroom Detail">Book The King's Detail</a>
           </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== GALLERY ===== -->
+    <section class="section" id="gallery">
+      <div class="container">
+        <div class="section__head reveal">
+          <span class="eyebrow">Recent Work</span>
+          <h2 class="section__title">Real Cars. <span class="gold-text">Real Results.</span></h2>
+          <p class="section__lead">A few of Olaf's recent details from driveways and garages around Oakland County.</p>
+        </div>
+        <div class="gallery">
+          <figure class="gallery__item  reveal">
+            <button type="button" class="gallery__btn" data-full="images/bmw-exterior.jpg" aria-label="Enlarge photo: Blue BMW coupe after an exterior detail">
+              <img src="images/bmw-exterior.jpg" alt="Blue BMW coupe after an exterior detail" loading="lazy" decoding="async">
+              <figcaption>Exterior Detail</figcaption>
+            </button>
+          </figure>
+          <figure class="gallery__item gallery__item--tall reveal">
+            <button type="button" class="gallery__btn" data-full="images/cadillac-leather-seats.jpg" aria-label="Enlarge photo: Spotless brown leather seats in a Cadillac SUV">
+              <img src="images/cadillac-leather-seats.jpg" alt="Spotless brown leather seats in a Cadillac SUV" loading="lazy" decoding="async">
+              <figcaption>Leather Interior</figcaption>
+            </button>
+          </figure>
+          <figure class="gallery__item  reveal">
+            <button type="button" class="gallery__btn" data-full="images/foam-wash.jpg" aria-label="Enlarge photo: Sedan covered in thick snow foam during a driveway wash">
+              <img src="images/foam-wash.jpg" alt="Sedan covered in thick snow foam during a driveway wash" loading="lazy" decoding="async">
+              <figcaption>Foam Pre-Wash</figcaption>
+            </button>
+          </figure>
+          <figure class="gallery__item gallery__item--tall reveal">
+            <button type="button" class="gallery__btn" data-full="images/audi-s5-interior.jpg" aria-label="Enlarge photo: Cleaned Audi S5 interior with quilted leather seats">
+              <img src="images/audi-s5-interior.jpg" alt="Cleaned Audi S5 interior with quilted leather seats" loading="lazy" decoding="async">
+              <figcaption>Audi S5 Interior</figcaption>
+            </button>
+          </figure>
+          <figure class="gallery__item  reveal">
+            <button type="button" class="gallery__btn" data-full="images/mazda-interior.jpg" aria-label="Enlarge photo: Detailed Mazda interior with protected steering wheel">
+              <img src="images/mazda-interior.jpg" alt="Detailed Mazda interior with protected steering wheel" loading="lazy" decoding="async">
+              <figcaption>Interior Reset</figcaption>
+            </button>
+          </figure>
+          <figure class="gallery__item  reveal">
+            <button type="button" class="gallery__btn" data-full="images/audi-s5-cockpit.jpg" aria-label="Enlarge photo: Audi S5 dashboard, wheel and floor mats after detailing">
+              <img src="images/audi-s5-cockpit.jpg" alt="Audi S5 dashboard, wheel and floor mats after detailing" loading="lazy" decoding="async">
+              <figcaption>Cockpit Detail</figcaption>
+            </button>
+          </figure>
         </div>
       </div>
     </section>
@@ -411,6 +432,12 @@
     <a href="tel:+12489786653" class="btn btn--ghost">Call</a>
     <a href="sms:+12489786653" class="btn btn--ghost">Text</a>
     <a href="#book" class="btn btn--gold">Book Now</a>
+  </div>
+
+  <!-- Photo lightbox -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Enlarged photo" hidden>
+    <button type="button" class="lightbox__close" aria-label="Close photo">&times;</button>
+    <img class="lightbox__img" src="images/bmw-exterior.jpg" alt="">
   </div>
 
   <script src="script.js"></script>

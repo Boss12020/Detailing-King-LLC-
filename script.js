@@ -70,7 +70,7 @@
   /* ---------- Scroll reveal ---------- */
   var reveals = document.querySelectorAll(".reveal");
   // Stagger siblings inside grids
-  document.querySelectorAll(".services, .packages, .reviews, .hero__content").forEach(function (group) {
+  document.querySelectorAll(".services, .packages, .gallery, .reviews, .hero__content").forEach(function (group) {
     group.querySelectorAll(":scope > .reveal").forEach(function (el, i) {
       el.style.setProperty("--delay", (i * 0.1) + "s");
     });
@@ -102,6 +102,37 @@
     var d = new Date();
     var pad = function (n) { return (n < 10 ? "0" : "") + n; };
     dateInput.min = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+  }
+
+  /* ---------- Gallery lightbox ---------- */
+  var lightbox = document.getElementById("lightbox");
+  if (lightbox) {
+    var lbImg = lightbox.querySelector(".lightbox__img");
+    var lbClose = lightbox.querySelector(".lightbox__close");
+    var lastTrigger = null;
+    var openLightbox = function (btn) {
+      var img = btn.querySelector("img");
+      lbImg.src = btn.getAttribute("data-full");
+      lbImg.alt = img ? img.alt : "";
+      lastTrigger = btn;
+      lightbox.hidden = false;
+      document.body.style.overflow = "hidden";
+      requestAnimationFrame(function () { lightbox.classList.add("is-open"); });
+      lbClose.focus();
+    };
+    var closeLightbox = function () {
+      lightbox.classList.remove("is-open");
+      document.body.style.overflow = "";
+      setTimeout(function () { lightbox.hidden = true; }, 300);
+      if (lastTrigger) lastTrigger.focus();
+    };
+    document.querySelectorAll(".gallery__btn").forEach(function (btn) {
+      btn.addEventListener("click", function () { openLightbox(btn); });
+    });
+    lightbox.addEventListener("click", closeLightbox);
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && !lightbox.hidden) closeLightbox();
+    });
   }
 
   var year = document.getElementById("year");
