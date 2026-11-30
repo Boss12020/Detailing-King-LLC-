@@ -9,7 +9,7 @@ Pillow draws every frame, numpy synthesizes the drone + sound effects,
 edge-tts reads the narration (falls back to the system voice offline),
 ffmpeg encodes and muxes.
 
-To make Part 2: edit OUTPUT, PART_LABEL and the STORY list below, then rerun.
+To make Part 2: edit OUTPUT and the STORY list below, then rerun.
 """
 import asyncio
 import hashlib
@@ -50,10 +50,13 @@ GROUP_HISTORY = [
     dict(type="in", frm="3A", text="anyone else hear that noise upstairs?"),
 ]
 JOINED = dict(type="sys", text="7C joined the chat")
-RULES_MSGS = [
-    dict(type="7c", text="RULES FOR TONIGHT"),
-    dict(type="7c", text="1. Don't use the elevator.\n2. If someone knocks and says your name, don't answer.\n3. Keep one light on until sunrise."),
+RULE_TITLE = dict(type="7c", text="RULES FOR TONIGHT")
+RULE_BUBBLES = [
+    dict(type="7c", text="1. Don't use the elevator."),
+    dict(type="7c", text="2. If someone knocks and says your name, don't answer."),
+    dict(type="7c", text="3. Keep one light on until sunrise."),
 ]
+RULES_MSGS = [RULE_TITLE] + RULE_BUBBLES      # always separate bubbles
 
 STORY = [
     dict(clock="2:47 AM", say="At 2:47 AM, my phone lit up.", hl={"LIT": "y"},
@@ -69,17 +72,31 @@ STORY = [
          visual=dict(kind="cutaway", mode="pan", pan_end="floors"),
          fx=[("hit", "floors+0.1")]),
 
-    dict(clock="2:48 AM", say="Then 7C started typing.", hl={"TYPING": "y"}, extra=1.3,
+    dict(clock="2:48 AM", say="Then 7C started typing.", hl={"TYPING": "y"}, extra=2.1,
          visual=dict(kind="chat", **GROUP, history=GROUP_HISTORY + [JOINED],
                      msgs=[dict(type="typing", frm="7C", at=0.15, until="end+0.35"),
-                           dict(RULES_MSGS[0], at="end+0.35")])),
+                           dict(RULE_TITLE, at="end+0.35"),
+                           dict(type="typing", frm="7C", at="end+0.75", until="end+1.75"),
+                           dict(RULE_BUBBLES[0], at="end+1.75", sound="buzz")]),
+         preview="end+2.1"),
 
     dict(clock="2:48 AM", say="Rule one. Don't use the elevator.", hl={"ELEVATOR": "r"},
          visual=dict(kind="rule", num=1, text="DON'T USE THE [ELEVATOR].")),
 
+    # silent chat beat: typing ~1 s, then rule 2 bubble, then cut to its card
+    dict(clock="2:48 AM", say="", seconds=1.9,
+         visual=dict(kind="chat", **GROUP, history=GROUP_HISTORY + [JOINED, RULE_TITLE] + RULE_BUBBLES[:1],
+                     msgs=[dict(type="typing", frm="7C", at=0.1, until=1.1),
+                           dict(RULE_BUBBLES[1], at=1.1, sound="buzz")])),
+
     dict(clock="2:48 AM", say="Rule two. If someone knocks and says your name... don't answer.",
          hl={"KNOCKS": "y", "ANSWER": "r"},
          visual=dict(kind="rule", num=2, text="IF SOMEONE KNOCKS AND SAYS YOUR NAME, [DON'T ANSWER].")),
+
+    dict(clock="2:48 AM", say="", seconds=1.9,
+         visual=dict(kind="chat", **GROUP, history=GROUP_HISTORY + [JOINED, RULE_TITLE] + RULE_BUBBLES[:2],
+                     msgs=[dict(type="typing", frm="7C", at=0.1, until=1.1),
+                           dict(RULE_BUBBLES[2], at=1.1, sound="buzz")])),
 
     dict(clock="2:48 AM", say="Rule three. Keep one light on until sunrise.", hl={"LIGHT": "y", "SUNRISE": "r"},
          visual=dict(kind="rule", num=3, text="KEEP ONE [LIGHT] ON UNTIL SUNRISE.")),
@@ -135,8 +152,20 @@ STORY = [
                            dict(type="7c", text="2B didn't.", at="2B")]),
          fx=[("hit", "2B")]),
 
-    dict(clock="6:12 AM", hud=False, say="Part two... tomorrow.", captions=False, extra=1.6,
-         visual=dict(kind="end", big="PART 2", small="7C")),
+    # viewer choice: hold 3 s after the voice, then fade to black
+    dict(clock="6:12 AM", hud=False,
+         say="What should I do? A, message 7C back. Or B, go check on 2B. Comment A or B.",
+         hl={"7C": "r", "2B": "y", "COMMENT": "y"}, extra=3.0 - PAUSE_AFTER_LINE + 0.6, fade_out=0.6,
+         visual=dict(kind="choice", title="WHAT SHOULD SAM DO?",
+                     a="[A:] MESSAGE 7C BACK", b="{B:} GO CHECK ON 2B", a_at="a", b_at="b",
+                     cta="COMMENT A OR B", cta_emoji="\U0001F447", cta_at="comment"),
+         preview="end+1.0"),
+
+    # neon end card: hold 4 s after the voice, then text + drone fade out together
+    dict(clock="6:12 AM", hud=False, captions=False, say="Part two... coming soon.",
+         extra=4.0 - PAUSE_AFTER_LINE + 1.5, fade_out=1.5,
+         visual=dict(kind="neon", lines=["PART 2", "COMING SOON"], at=0.3),
+         fx=[("hit", 0.3)], preview="end+1.5"),
 ]
 
 UNIT_COLORS = {"1C": (120, 200, 150), "3A": (110, 180, 255), "5C": (255, 170, 90),
@@ -417,6 +446,10 @@ def tracked(d, cx, y, text, f, fill, track, anchor_left=None):
 
 
 def colored_glow(sprite, color, radius=26, strength=1.3):
+    pad = int(radius * 2)                       # room so the glow fades out instead of being cut square
+    big = Image.new("RGBA", (sprite.width + 2 * pad, sprite.height + 2 * pad), (0, 0, 0, 0))
+    big.paste(sprite, (pad, pad))
+    sprite = big
     a = sprite.split()[3].filter(ImageFilter.GaussianBlur(radius)).point(lambda v: min(255, int(v * strength)))
     g = Image.new("RGBA", sprite.size, color + (0,))
     g.putalpha(a)
@@ -616,7 +649,11 @@ class Scene:
         self.voice = np.concatenate(audio) if audio else np.zeros(1, np.float32)
         self.units = units
         self.voice_end = len(self.voice) / 44100
-        self.dur = self.voice_end + PAUSE_AFTER_LINE + cfg.get("extra", 0)
+        if cfg["say"].strip():
+            self.dur = self.voice_end + PAUSE_AFTER_LINE + cfg.get("extra", 0)
+        else:                                   # silent beat with a fixed length
+            self.voice_end = 0.0
+            self.dur = cfg.get("seconds", 2.0)
         self.n = int(round(self.dur * FPS))
         self.dur = self.n / FPS
 
@@ -942,7 +979,8 @@ def msg_sprite(m, dots=0):
                   outline=RED if frm == "7C" else None, width=3 * S)
         d.text((42 * S, ay), frm, font=bold(24 * S), fill=RED if frm == "7C" else WHITE, anchor="mm")
         if show_name:
-            d.text((bx0 * S + 8 * S, 30 * S), "7C" if typ in ("7c", "typing") and frm == "7C" else name,
+            d.text((bx0 * S + 8 * S, 30 * S), f"{frm} is typing..." if typ == "typing" else
+                   ("7C" if typ == "7c" else name),
                    font=bold(26 * S), fill=col, anchor="ls")
     by0 = name_h
     if typ == "7c":
@@ -1409,23 +1447,113 @@ def peephole_frame(st, sc, t, f):
 
 
 # ---------------------------------------------------------------- end card
-def end_setup(sc):
+EMOJI_FONTS = [("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", 109),
+               ("/System/Library/Fonts/Apple Color Emoji.ttc", 160),
+               ("C:/Windows/Fonts/seguiemj.ttf", 109)]
+
+
+def emoji_sprite(ch, height):
+    """Color emoji from a system emoji font; falls back to a drawn arrow."""
+    for path, size in EMOJI_FONTS:
+        try:
+            f = ImageFont.truetype(path, size)
+            im = Image.new("RGBA", (size * 2, size * 2), (0, 0, 0, 0))
+            ImageDraw.Draw(im).text((size, size), ch, font=f, embedded_color=True, anchor="mm")
+            bb = im.getbbox()
+            if bb:
+                im = im.crop(bb)
+                return im.resize((int(im.width * height / im.height), height), Image.LANCZOS)
+        except Exception:  # noqa: BLE001
+            continue
+    im = Image.new("RGBA", (height * 2, height * 2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rectangle((height * 0.7, 0, height * 1.3, height * 1.1), fill=YELLOW)
+    d.polygon([(0, height), (height * 2, height), (height, height * 2)], fill=YELLOW)
+    return im.resize((height, height), Image.LANCZOS)
+
+
+def choice_card(markup, border):
+    CWd, CHt = 920, 230
+    card = Image.new("RGBA", (CWd * SS, CHt * SS), (0, 0, 0, 0))
+    c = SD(card)
+    c.rect((12, 12, CWd - 12, CHt - 12), border, r=40)
+    c.rect((22, 22, CWd - 22, CHt - 22), (22, 12, 26), r=32)
+    card = card.resize((CWd, CHt), Image.LANCZOS)
+    txt = render_markup(markup, 66, CWd - 80, stroke=0, shadow=False)
+    card.paste(txt, (int(CWd / 2 - txt.width / 2), int(CHt / 2 - txt.height / 2)), txt)
+    return colored_glow(card, border, radius=24, strength=0.8)
+
+
+def choice_setup(sc):
     v = sc.visual
-    big = colored_glow(render_markup(f"[{v['big']}]", 190, 960, stroke=0, shadow=False), RED, 30, 1.3)
-    small = render_markup(v["small"], 70, 600, stroke=0, shadow=False, font_fn=bold)
-    return {"big": big, "small": small, "focus": (540, 900)}
+    cta_txt = render_markup(v["cta"], 52, 800, stroke=0, shadow=False, font_fn=bold)
+    emo = emoji_sprite(v.get("cta_emoji", "\U0001F447"), 62)
+    cta = Image.new("RGBA", (cta_txt.width + emo.width + 12, max(cta_txt.height, emo.height)), (0, 0, 0, 0))
+    cta.paste(cta_txt, (0, (cta.height - cta_txt.height) // 2), cta_txt)
+    cta.paste(emo, (cta_txt.width - 6, (cta.height - emo.height) // 2 - 4), emo)
+    return {"title": render_markup(f"[{v['title']}]", 80, 1010, stroke=0, shadow=False),
+            "a": choice_card(v["a"], RED), "b": choice_card(v["b"], YELLOW), "cta": cta,
+            "t_a": sc.cue(v.get("a_at"), 1.0), "t_b": sc.cue(v.get("b_at"), 2.5),
+            "t_cta": sc.cue(v.get("cta_at"), sc.voice_end - 1.5), "focus": (540, 900)}
 
 
-def end_frame(st, sc, t, f):
+def choice_frame(st, sc, t, f):
     img = Image.new("RGB", (W, H), (3, 2, 5))
-    a = min(1, max(0, (t - 0.2) / 1.0))
-    if a > 0:
-        sp = with_alpha(st["big"], a)
-        img.paste(sp, (int(W / 2 - sp.width / 2), int(860 - sp.height / 2)), sp)
-    a2 = min(1, max(0, (t - 1.0) / 0.8))
-    if a2 > 0:
-        sp = with_alpha(st["small"], a2)
-        img.paste(sp, (int(W / 2 - sp.width / 2), int(1010 - sp.height / 2)), sp)
+    paste_pop(img, st["title"], W / 2, 330, f - 2)
+    for key, cy in (("a", 760), ("b", 1060)):
+        k = t - st["t_" + key]
+        if k < 0:
+            continue
+        p = min(1, k / 0.35)
+        e = 1 - (1 - p) ** 3
+        sp = with_alpha(st[key], e)
+        img.paste(sp, (int(W / 2 - sp.width / 2 + (1 - e) * 700), int(cy - sp.height / 2)), sp)
+    paste_pop(img, st["cta"], W / 2, 1765, f - int(round(st["t_cta"] * FPS)))
+    return img
+
+
+def neon_setup(sc):
+    v = sc.visual
+    layer = Image.new("RGBA", (W, 760), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    sizes = [220, 118]
+    ys = [300, 520]
+    for txt, size, y in zip(v["lines"], sizes, ys):
+        f = heavy(size)
+        while f.getlength(txt) > 960 and size > 40:
+            size -= 6
+            f = heavy(size)
+        d.text((W / 2, y), txt, font=f, fill=(255, 84, 104), anchor="mm", stroke_width=6, stroke_fill=(255, 150, 162))
+    a = layer.split()[3]
+
+    def glow_layer(radius, gain):
+        g = Image.new("RGBA", layer.size, RED + (0,))
+        g.putalpha(a.filter(ImageFilter.GaussianBlur(radius)).point(lambda x: min(255, int(x * gain))))
+        return g
+    rng = random.Random(21)
+    flick, t = [], 1.2
+    while t < sc.dur:
+        t += rng.uniform(0.6, 1.8)
+        flick.append((t, t + rng.uniform(0.04, 0.1)))
+    return {"core": layer, "g1": glow_layer(16, 2.2), "g2": glow_layer(55, 3.0),
+            "at": sc.cue(v.get("at"), 0.3), "flick": flick, "focus": (540, 900)}
+
+
+def neon_frame(st, sc, t, f):
+    img = Image.new("RGB", (W, H), BLACK)
+    k = t - st["at"]
+    if k < 0:
+        return img
+    on = 1.0
+    if k < 0.45 and int(k * 22) % 3 == 1:          # sputters on like a neon tube
+        on = 0.25
+    if any(a <= t < b for a, b in st["flick"]):
+        on = 0.4
+    pulse = 0.78 + 0.22 * math.sin(2 * math.pi * 0.55 * k)
+    y = int(900 - st["core"].height / 2)
+    for key, a in (("g2", 0.9 * pulse * on), ("g1", pulse * on), ("core", 0.55 + 0.45 * on)):
+        sp = with_alpha(st[key], a)
+        img.paste(sp, (0, y), sp)
     return img
 
 
@@ -1440,7 +1568,8 @@ KINDS = {  # setup, frame, zoom_end
     "elevator": (elevator_setup, elevator_frame, 1.10),
     "bedroom": (bedroom_setup, bedroom_frame, 1.07),
     "peephole": (peephole_setup, peephole_frame, 1.08),
-    "end": (end_setup, end_frame, 1.03),
+    "choice": (choice_setup, choice_frame, 1.03),
+    "neon": (neon_setup, neon_frame, 1.03),
 }
 
 
@@ -1523,7 +1652,7 @@ def scene_events(sc):
     if sc.visual["kind"] == "chat":
         for m in sc.visual.get("msgs", []):
             if m["type"] != "typing":
-                ev.append((sc.cue(m.get("at"), 0.2), "blip", None))
+                ev.append((sc.cue(m.get("at"), 0.2), "softbuzz" if m.get("sound") == "buzz" else "blip", None))
     return ev
 
 
@@ -1576,8 +1705,9 @@ def render(scenes, write_frame=None, preview_only=False):
             g = gf + f
             if g < 8:
                 img = Image.blend(black, img, (g + 1) / 9)
-            if g >= total - 30:
-                img = Image.blend(img, black, (g - (total - 30) + 1) / 30)
+            fo = sc.cfg.get("fade_out", 1.0 if sc is scenes[-1] else 0)
+            if fo and t > sc.dur - fo:
+                img = Image.blend(img, black, min(1, (t - (sc.dur - fo)) / fo + 1 / FPS))
             if f == pf:
                 img.save(os.path.join(PREVIEW_DIR, f"scene_{sc.idx + 1:02d}_{sc.visual['kind']}.png"))
             if write_frame:
@@ -1611,8 +1741,8 @@ def synth_audio(scenes, path):
     noise = lowpass(rng.standard_normal(N).astype(np.float32), 80) * 3.5
     dr = (0.5 * drone * lfo + 0.35 * noise)
     end_sc = scenes[-1]
-    fade_end = np.clip((end_sc.start + end_sc.dur - t) / max(0.5, end_sc.dur), 0, 1)
-    dr *= np.minimum(1, t / 2.0) * np.where(t >= end_sc.start, fade_end, 1)
+    fo = end_sc.cfg.get("fade_out", 1.0)
+    dr *= np.minimum(1, t / 2.0) * np.clip((end_sc.start + end_sc.dur - t) / fo, 0, 1)
     out += 0.11 * dr / max(1e-6, np.abs(dr).max())
 
     def add(sig, at, gain=1.0):
@@ -1670,6 +1800,8 @@ def synth_audio(scenes, path):
                 add(ding(), at, 0.16)
             elif typ in ("boom", "hit"):
                 add(boom(), at, 0.55)
+            elif typ == "softbuzz":
+                add(buzz()[: int(0.3 * SR)] * np.linspace(1, 0.2, int(0.3 * SR)), at, 0.07)
             elif typ == "blip":
                 add(blip(), at, 0.06)
             elif typ == "flicker":
