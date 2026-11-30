@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """
-make_video.py - 15 s vertical "rules" horror short, drawn entirely with code.
+make_video.py - "7C" horror series, drawn entirely with code.
 
-    python3 make_video.py            # renders rules_short.mp4 + previews/scene_N.png
-    python3 make_video.py --previews # only renders the 6 preview PNGs (fast)
+    python3 make_video.py             # full render -> 7C_part1.mp4
+    python3 make_video.py --previews  # one PNG per scene in previews_7c/ (fast check)
 
-Everything is drawn with Pillow (+ numpy for gradients / glows / fisheye),
-encoded with ffmpeg. Audio is synthesized here too (sines + noise).
+Pillow draws every frame, numpy synthesizes the drone + sound effects,
+edge-tts reads the narration (falls back to the system voice offline),
+ffmpeg encodes and muxes.
+
+To make Part 2: edit OUTPUT, PART_LABEL and the STORY list below, then rerun.
 """
+import asyncio
+import hashlib
+import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -19,58 +26,149 @@ import wave
 
 # =====================================================================
 #  STORY - EDIT ME
-#  Caption markup:  {WORD} -> yellow   [WORD] -> red   (can span words)
 # =====================================================================
-CLOCK_TEXT = "3:12 AM"
-APT_TEXT = "APT 6B"
-COUNTDOWN_START = 59 * 60 + 59          # 59:59
+OUTPUT = "7C_part1.mp4"
+PREVIEW_DIR = "previews_7c"
+APT = "APT 4A"
+SUNRISE_START = 3 * 3600 + 13 * 60          # "SUNRISE IN 03:13:00", ticks every real second
+VOICE = "en-US-ChristopherNeural"
+RATE = "-8%"
+PAUSE_AFTER_LINE = 0.4                      # silence after each narration line
 
-SCENES = [
-    {"kind": "bedroom",  "seconds": 2.5, "caption": "EVERY PHONE {BUZZED}."},
-    {"kind": "closeup",  "seconds": 2.5, "caption": "SAME {MESSAGE}."},
-    {"kind": "alert",    "seconds": 2.5, "caption": ""},
-    {"kind": "peephole", "seconds": 2.5, "caption": "THEN SOMEONE [KNOCKED]."},
-    {"kind": "building", "seconds": 2.5, "caption": "IT WASN'T JUST [ME]."},
-    {"kind": "ending",   "seconds": 2.5, "caption": ""},
+# Narration notes:
+#   <1.0>  inside "say" = 1 second pause in the voice.
+#   hl     = words to highlight in captions: "y" yellow, "r" red (one per caption chunk).
+#   extra  = seconds added after the line (room for effects).
+#   Cues ("at", fx times) can be: seconds (1.2), a spoken word ("seven"),
+#   a word plus offset ("wrote+0.4"), or "end+0.3" (after the voice ends).
+#   fx: buzz, knock (shake), ding, boom, shake, hit (shake + red flash + boom), flicker.
+
+GROUP = dict(title="Maple Court Residents", sub="24 members", avatar=("MC", (90, 70, 150)))
+GROUP_HISTORY = [
+    dict(type="divider", text="Yesterday 11:02 PM"),
+    dict(type="in", frm="1C", text="package room door is unlocked again"),
+    dict(type="in", frm="3A", text="anyone else hear that noise upstairs?"),
+]
+JOINED = dict(type="sys", text="7C joined the chat")
+RULES_MSGS = [
+    dict(type="7c", text="RULES FOR TONIGHT"),
+    dict(type="7c", text="1. Don't use the elevator.\n2. If someone knocks and says your name, don't answer.\n3. Keep one light on until sunrise."),
 ]
 
-ALERT_TITLE = "EMERGENCY ALERT"
-ALERT_SUB = "DO NOT IGNORE"
-ALERT_BIG = "DON'T OPEN YOUR [DOOR]"
-ALERT_SMALL = "Issued 3:12 AM \u00b7 All residents"
-ALERT_BUTTON = "DISMISS"
+STORY = [
+    dict(clock="2:47 AM", say="At 2:47 AM, my phone lit up.", hl={"LIT": "y"},
+         visual=dict(kind="exterior", flash="lit"),
+         fx=[("buzz", 0.1), ("buzz", 0.75)]),
 
-YOU_LABEL = "YOU - 6B"
-YOU_FLOOR, YOU_COL = 6, "B"             # highlighted room in the building
-ENDING_TEXT = "[RULE #2 TOMORROW.]"
+    dict(clock="2:47 AM", say="Someone new had joined our building's group chat. Their name was 7C.",
+         hl={"JOINED": "y", "7C": "r"},
+         visual=dict(kind="chat", **GROUP, history=GROUP_HISTORY,
+                     msgs=[dict(JOINED, at="joined")])),
 
-OUTPUT = "rules_short.mp4"
-PREVIEW_DIR = "previews"
-AUDIO = True
+    dict(clock="2:47 AM", say="Our building only has six floors.", hl={"SIX": "r"},
+         visual=dict(kind="cutaway", mode="pan", pan_end="floors"),
+         fx=[("hit", "floors+0.1")]),
+
+    dict(clock="2:48 AM", say="Then 7C started typing.", hl={"TYPING": "y"}, extra=1.3,
+         visual=dict(kind="chat", **GROUP, history=GROUP_HISTORY + [JOINED],
+                     msgs=[dict(type="typing", frm="7C", at=0.15, until="end+0.35"),
+                           dict(RULES_MSGS[0], at="end+0.35")])),
+
+    dict(clock="2:48 AM", say="Rule one. Don't use the elevator.", hl={"ELEVATOR": "r"},
+         visual=dict(kind="rule", num=1, text="DON'T USE THE [ELEVATOR].")),
+
+    dict(clock="2:48 AM", say="Rule two. If someone knocks and says your name... don't answer.",
+         hl={"KNOCKS": "y", "ANSWER": "r"},
+         visual=dict(kind="rule", num=2, text="IF SOMEONE KNOCKS AND SAYS YOUR NAME, [DON'T ANSWER].")),
+
+    dict(clock="2:48 AM", say="Rule three. Keep one light on until sunrise.", hl={"LIGHT": "y", "SUNRISE": "r"},
+         visual=dict(kind="rule", num=3, text="KEEP ONE [LIGHT] ON UNTIL SUNRISE.")),
+
+    dict(clock="2:49 AM",
+         say="Everyone thought it was a joke. Then Mrs. Okafor from 2B wrote... the elevator is moving.",
+         hl={"JOKE": "y", "OKAFOR": "y", "MOVING": "r"},
+         visual=dict(kind="chat", **GROUP, history=GROUP_HISTORY + [JOINED] + RULES_MSGS,
+                     msgs=[dict(type="in", frm="3A", text="lol who is this", at=0.3),
+                           dict(type="in", frm="5C", text="not funny", at="joke+0.2"),
+                           dict(type="in", frm="2B", name="2B - Mrs. Okafor", text="the elevator is moving",
+                                at="wrote+0.35")])),
+
+    dict(clock="2:50 AM", say="I looked into the hallway. The elevator went up... and stopped on seven.",
+         hl={"HALLWAY": "y", "SEVEN": "r"}, extra=0.7,
+         visual=dict(kind="elevator", start="elevator", seven="seven"),
+         fx=[("ding", "seven"), ("hit", "seven")]),
+
+    dict(clock="2:51 AM", say="Then someone knocked on my door.", hl={"KNOCKED": "r"}, extra=2.1,
+         visual=dict(kind="bedroom", pose="sit", shadows="end+0.15"),
+         fx=[("knock", "end+0.15"), ("knock", "end+0.7"), ("knock", "end+1.25")],
+         captions=[("end+0.15", "[KNOCK.]"), ("end+0.7", "KNOCK. [KNOCK.]"),
+                   ("end+1.25", "KNOCK. KNOCK. [KNOCK.]")],
+         preview="end+1.6"),
+
+    dict(clock="2:51 AM", say="'Sam, it's me. I forgot my key.' It was my roommate Jess's voice.",
+         hl={"SAM": "y", "KEY": "y", "JESS'S": "r"},
+         visual=dict(kind="peephole"), fx=[("flicker", 11)]),
+
+    dict(clock="2:52 AM", say="But Jess was at her mom's. She texted me ten minutes ago.",
+         hl={"MOM'S": "y", "TEN": "r"},
+         visual=dict(kind="chat", title="Jess", sub="roommate", avatar=("J", (226, 110, 150)),
+                     history=[dict(type="divider", text="Today 2:41 AM")],
+                     msgs=[dict(type="in", frm="J", name="Jess", color=(255, 150, 180),
+                                text="night at my mom's, back sunday \U0001F49B", at=0.1)]),
+         fx=[("hit", "ten")]),
+
+    dict(clock="3:05 AM", say="One by one, the lights in the building went out. 2B was the last one.",
+         hl={"OUT": "y", "2B": "r"}, extra=1.0,
+         visual=dict(kind="cutaway", mode="lights_out", last="2B", last_cue="2B", last_off="end+0.1"),
+         fx=[("boom", "end+0.1")], preview="2B+0.6"),
+
+    dict(clock="3:06 AM", say="I kept my lamp on. I didn't move until the sun came up.",
+         hl={"LAMP": "y", "SUN": "y"},
+         visual=dict(kind="bedroom", pose="hug"), fx=[("flicker", 14)]),
+
+    dict(clock="6:12 AM", sunrise_done=True,
+         say="Then 7C sent me a private message. You followed the rules. <1.0> 2B didn't.",
+         hl={"PRIVATE": "y", "RULES": "y", "2B": "r"}, extra=0.8,
+         visual=dict(kind="chat", title="7C", sub="private message", avatar=("7C", (30, 8, 14)), morning=True,
+                     history=[dict(type="divider", text="Today 6:12 AM")],
+                     msgs=[dict(type="7c", text="You followed the rules.", at="you"),
+                           dict(type="7c", text="2B didn't.", at="2B")]),
+         fx=[("hit", "2B")]),
+
+    dict(clock="6:12 AM", hud=False, say="Part two... tomorrow.", captions=False, extra=1.6,
+         visual=dict(kind="end", big="PART 2", small="7C")),
+]
+
+UNIT_COLORS = {"1C": (120, 200, 150), "3A": (110, 180, 255), "5C": (255, 170, 90),
+               "2B": (255, 120, 140), "7C": (224, 36, 58)}
 # =====================================================================
 
 W, H, FPS = 1080, 1920, 30
-SS = 2                                   # supersampling for drawn shapes
-CAPTION_Y = 1530                         # caption block center
+SS = 2
+CAPTION_Y = 1565
 
 
 # ---------------------------------------------------------------- deps
 def ensure_deps():
-    try:
-        import PIL  # noqa: F401
-        import numpy  # noqa: F401
-    except ImportError:
-        print("Installing Pillow + numpy ...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "pillow", "numpy"])
+    need = []
+    for mod, pkg in (("PIL", "pillow"), ("numpy", "numpy"), ("edge_tts", "edge-tts")):
+        try:
+            __import__(mod)
+        except ImportError:
+            need.append(pkg)
+    if need:
+        print("Installing", *need)
+        subprocess.call([sys.executable, "-m", "pip", "install", "--quiet", *need])
     ff = shutil.which("ffmpeg")
     if ff:
         return ff
     print("ffmpeg not found - trying to install ...")
     if sys.platform == "darwin" and shutil.which("brew"):
         subprocess.call(["brew", "install", "ffmpeg"])
+    elif sys.platform.startswith("win") and shutil.which("winget"):
+        subprocess.call(["winget", "install", "-e", "--id", "Gyan.FFmpeg"])
     elif shutil.which("apt-get"):
         pre = [] if os.geteuid() == 0 else ["sudo"]
-        subprocess.call(pre + ["apt-get", "update", "-qq"])
         subprocess.call(pre + ["apt-get", "install", "-y", "-qq", "ffmpeg"])
     ff = shutil.which("ffmpeg")
     if ff:
@@ -89,9 +187,13 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont  # noqa: E402
 WHITE = (255, 255, 255)
 RED = (224, 36, 58)          # #e0243a
 YELLOW = (255, 210, 63)      # #ffd23f
+LAMP = (255, 179, 71)        # #ffb347
 BLUE = (64, 150, 255)
-LAMP = (255, 186, 104)
 BLACK = (0, 0, 0)
+HOOD, HOOD_D = (132, 134, 148), (100, 102, 116)
+SKIN = (226, 182, 156)
+HAIR = (30, 22, 34)
+PANTS = (46, 50, 82)
 
 
 # ---------------------------------------------------------------- fonts
@@ -104,25 +206,34 @@ def _font(cands, size):
     return ImageFont.load_default(size)
 
 
-HEAVY = ["/usr/share/fonts/opentype/inter/Inter-Black.otf",
-         "/usr/share/fonts/opentype/inter/Inter-ExtraBold.otf",
-         "/System/Library/Fonts/Supplemental/Arial Black.ttf",
-         "/Library/Fonts/Arial Black.ttf", "C:/Windows/Fonts/ariblk.ttf",
-         "Inter-Black.otf", "DejaVuSans-Bold.ttf", "Arial Bold.ttf"]
-BOLD = ["/usr/share/fonts/opentype/inter/Inter-Bold.otf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "C:/Windows/Fonts/arialbd.ttf", "DejaVuSans-Bold.ttf"]
-MONO = ["/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-ExtraBold.ttf",
-        "/System/Library/Fonts/Menlo.ttc", "C:/Windows/Fonts/consolab.ttf",
-        "DejaVuSansMono-Bold.ttf"]
+_FONTS = {
+    "heavy": ["/usr/share/fonts/opentype/inter/Inter-Black.otf", "/usr/share/fonts/opentype/inter/Inter-ExtraBold.otf",
+              "/System/Library/Fonts/Supplemental/Arial Black.ttf", "/Library/Fonts/Arial Black.ttf",
+              "C:/Windows/Fonts/ariblk.ttf", "DejaVuSans-Bold.ttf"],
+    "bold": ["/usr/share/fonts/opentype/inter/Inter-Bold.otf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+             "C:/Windows/Fonts/arialbd.ttf", "DejaVuSans-Bold.ttf"],
+    "semi": ["/usr/share/fonts/opentype/inter/Inter-SemiBold.otf", "/System/Library/Fonts/Supplemental/Arial.ttf",
+             "C:/Windows/Fonts/arial.ttf", "DejaVuSans.ttf"],
+    "mono": ["/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-ExtraBold.ttf", "/System/Library/Fonts/Menlo.ttc",
+             "C:/Windows/Fonts/consolab.ttf", "DejaVuSansMono-Bold.ttf"],
+}
+_FC = {}
 
 
-def heavy(s): return _font(HEAVY, s)
-def bold(s): return _font(BOLD, s)
-def mono(s): return _font(MONO, s)
+def font(kind, size):
+    key = (kind, int(size))
+    if key not in _FC:
+        _FC[key] = _font(_FONTS[kind], int(size))
+    return _FC[key]
 
 
-# ---------------------------------------------------------------- helpers
+def heavy(s): return font("heavy", s)
+def bold(s): return font("bold", s)
+def semi(s): return font("semi", s)
+def mono(s): return font("mono", s)
+
+
+# ---------------------------------------------------------------- drawing helpers
 def grad_img(w, h, top, bottom):
     t = np.linspace(0, 1, max(h, 1))[:, None, None]
     a = np.array(top, float) * (1 - t) + np.array(bottom, float) * t
@@ -130,7 +241,7 @@ def grad_img(w, h, top, bottom):
 
 
 def glow(img, cx, cy, r, color, strength=0.6):
-    """Soft additive (screen-blend) light blob, radius ~r, falloff to ~2r."""
+    """Soft screen-blend light blob, radius ~r (falls off to ~2r)."""
     R = int(r * 2)
     x0, y0, x1, y1 = int(cx - R), int(cy - R), int(cx + R), int(cy + R)
     X0, Y0, X1, Y1 = max(0, x0), max(0, y0), min(img.width, x1), min(img.height, y1)
@@ -156,32 +267,27 @@ class SD:
         self.img, self.s = img, s
         self.d = ImageDraw.Draw(img, "RGBA")
 
-    def B(self, b):
-        return [v * self.s for v in b]
+    def B(self, b): return [v * self.s for v in b]
+    def P(self, pts): return [(x * self.s, y * self.s) for x, y in pts]
 
-    def P(self, pts):
-        return [(x * self.s, y * self.s) for x, y in pts]
-
-    def rect(self, b, fill, r=0):
+    def rect(self, b, fill, r=0, outline=None, width=0):
         if r:
-            self.d.rounded_rectangle(self.B(b), radius=r * self.s, fill=fill)
+            self.d.rounded_rectangle(self.B(b), radius=r * self.s, fill=fill, outline=outline, width=int(width * self.s))
         else:
-            self.d.rectangle(self.B(b), fill=fill)
+            self.d.rectangle(self.B(b), fill=fill, outline=outline, width=int(width * self.s))
 
-    def ell(self, b, fill):
-        self.d.ellipse(self.B(b), fill=fill)
-
-    def circ(self, cx, cy, r, fill):
-        self.ell((cx - r, cy - r, cx + r, cy + r), fill)
-
-    def poly(self, pts, fill):
-        self.d.polygon(self.P(pts), fill=fill)
+    def ell(self, b, fill): self.d.ellipse(self.B(b), fill=fill)
+    def circ(self, cx, cy, r, fill): self.ell((cx - r, cy - r, cx + r, cy + r), fill)
+    def poly(self, pts, fill): self.d.polygon(self.P(pts), fill=fill)
 
     def line(self, pts, fill, w):
         self.d.line(self.P(pts), fill=fill, width=max(1, int(w * self.s)), joint="curve")
 
     def arc(self, b, a0, a1, fill, w):
         self.d.arc(self.B(b), a0, a1, fill=fill, width=max(1, int(w * self.s)))
+
+    def text(self, xy, txt, f, fill, anchor="mm"):
+        self.d.text((xy[0] * self.s, xy[1] * self.s), txt, font=font(f[0], f[1] * self.s), fill=fill, anchor=anchor)
 
     def grad(self, b, top, bottom, shape="rect", r=0):
         x0, y0, x1, y1 = [int(round(v * self.s)) for v in b]
@@ -201,16 +307,26 @@ class SD:
         glow(self.img, cx * self.s, cy * self.s, r * self.s, color, strength)
 
 
-def canvas(color=(0, 0, 0)):
-    img = Image.new("RGB", (W * SS, H * SS), color)
+def canvas(color=(0, 0, 0), h=H):
+    img = Image.new("RGB", (W * SS, h * SS), color)
     return img, SD(img)
 
 
 def down(img):
-    return img.resize((W, H), Image.LANCZOS)
+    return img.resize((img.width // SS, img.height // SS), Image.LANCZOS)
 
 
-# ---------------------------------------------------------------- text
+def heart(d, cx, cy, r, color):
+    """Vector heart (used for heart emoji so no emoji font is needed)."""
+    d.ellipse((cx - r, cy - r * 0.8, cx, cy + r * 0.1), fill=color)
+    d.ellipse((cx, cy - r * 0.8, cx + r, cy + r * 0.1), fill=color)
+    d.polygon([(cx - r * 0.98, cy - r * 0.2), (cx + r * 0.98, cy - r * 0.2), (cx, cy + r * 0.95)], fill=color)
+
+
+HEARTS = {"\U0001F49B": YELLOW, "\u2764": RED, "\U0001F49C": (170, 110, 255), "\U0001F499": BLUE}
+
+
+# ---------------------------------------------------------------- text sprites
 def parse_markup(text, base=WHITE):
     words, col = [[]], base
     for ch in text:
@@ -235,27 +351,32 @@ def parse_markup(text, base=WHITE):
     return [w for w in words if w]
 
 
-def render_markup(text, size, max_w, stroke=12, base=WHITE, shadow=True, line_h=1.04, font_fn=heavy):
+def render_markup(text, size, max_w, stroke=12, base=WHITE, shadow=True, line_h=1.04, font_fn=heavy, max_h=None):
     """Multi-line, centered, per-word colored text sprite (RGBA)."""
     words = parse_markup(text, base)
-    font = font_fn(size)
-    while size > 30 and max(sum(font.getlength(t) for t, _ in w) for w in words) > max_w:
-        size -= 4
-        font = font_fn(size)
-    sp = font.getlength(" ")
-    lines, cur, cw = [], [], 0
-    for w in words:
-        wl = sum(font.getlength(t) for t, _ in w)
-        if cur and cw + sp + wl > max_w:
+    while True:
+        f = font_fn(size)
+        sp = f.getlength(" ")
+        if size > 30 and max(sum(f.getlength(t) for t, _ in w) for w in words) > max_w:
+            size -= 4
+            continue
+        lines, cur, cw = [], [], 0
+        for w in words:
+            wl = sum(f.getlength(t) for t, _ in w)
+            if cur and cw + sp + wl > max_w:
+                lines.append((cur, cw))
+                cur, cw = [w], wl
+            else:
+                cw = wl if not cur else cw + sp + wl
+                cur.append(w)
+        if cur:
             lines.append((cur, cw))
-            cur, cw = [w], wl
-        else:
-            cw = wl if not cur else cw + sp + wl
-            cur.append(w)
-    if cur:
-        lines.append((cur, cw))
-    cap = -font.getbbox("H", anchor="ls")[1]
-    lh = int(size * line_h)
+        lh = int(size * line_h)
+        if max_h and size > 30 and lh * len(lines) > max_h:
+            size -= 4
+            continue
+        break
+    cap = -f.getbbox("H", anchor="ls")[1]
     pad = stroke + 18
     tw = int(max(l[1] for l in lines)) + 2 * pad
     th = int(cap + (len(lines) - 1) * lh + size * 0.25) + 2 * pad
@@ -268,11 +389,10 @@ def render_markup(text, size, max_w, stroke=12, base=WHITE, shadow=True, line_h=
             for w in ws:
                 for t, c in w:
                     if pas == 0:
-                        d.text((x, y), t, font=font, fill=BLACK, stroke_width=stroke,
-                               stroke_fill=BLACK, anchor="ls")
+                        d.text((x, y), t, font=f, fill=BLACK, stroke_width=stroke, stroke_fill=BLACK, anchor="ls")
                     else:
-                        d.text((x, y), t, font=font, fill=c, anchor="ls")
-                    x += font.getlength(t)
+                        d.text((x, y), t, font=f, fill=c, anchor="ls")
+                    x += f.getlength(t)
                 x += sp
             y += lh
     if shadow:
@@ -286,21 +406,30 @@ def render_markup(text, size, max_w, stroke=12, base=WHITE, shadow=True, line_h=
     return img
 
 
-def tracked(d, cx, y, text, font, fill, track):
-    widths = [font.getlength(c) for c in text]
+def tracked(d, cx, y, text, f, fill, track, anchor_left=None):
+    widths = [f.getlength(c) for c in text]
     total = sum(widths) + track * (len(text) - 1)
-    x = cx - total / 2
+    x = anchor_left if anchor_left is not None else cx - total / 2
     for c, wc in zip(text, widths):
-        d.text((x, y), c, font=font, fill=fill, anchor="ls")
+        d.text((x, y), c, font=f, fill=fill, anchor="ls")
         x += wc + track
+    return total
 
 
-def red_glow_sprite(sprite, radius=26, strength=1.3):
+def colored_glow(sprite, color, radius=26, strength=1.3):
     a = sprite.split()[3].filter(ImageFilter.GaussianBlur(radius)).point(lambda v: min(255, int(v * strength)))
-    g = Image.new("RGBA", sprite.size, RED + (0,))
+    g = Image.new("RGBA", sprite.size, color + (0,))
     g.putalpha(a)
     g.alpha_composite(sprite)
     return g
+
+
+def with_alpha(sprite, a):
+    if a >= 1:
+        return sprite
+    sp = sprite.copy()
+    sp.putalpha(sp.split()[3].point(lambda v: int(v * max(0, a))))
+    return sp
 
 
 POP_SCALE = [0.90, 0.95, 1.00, 1.05, 1.025, 1.00]   # 90% -> 105% -> 100% over 6 frames
@@ -308,368 +437,324 @@ POP_ALPHA = [0.35, 0.75, 1, 1, 1, 1]
 
 
 def paste_pop(img, sprite, cx, cy, k):
-    """Paste sprite centered at cx,cy with the pop-in animation (k = frames since appear)."""
     if k < 0:
         return
+    sp = sprite
     if k < len(POP_SCALE):
         s = POP_SCALE[k]
         sp = sprite.resize((max(1, int(sprite.width * s)), max(1, int(sprite.height * s))), Image.BILINEAR)
-        if POP_ALPHA[k] < 1:
-            sp.putalpha(sp.split()[3].point(lambda v, a=POP_ALPHA[k]: int(v * a)))
-    else:
-        sp = sprite
+        sp = with_alpha(sp, POP_ALPHA[k])
     img.paste(sp, (int(cx - sp.width / 2), int(cy - sp.height / 2)), sp)
 
 
 # =====================================================================
-#  SCENES - each has setup(n) -> state and frame(state, f, n) -> RGB
+#  VOICE (edge-tts with WordBoundary timings, system voice fallback)
 # =====================================================================
-
-# ---------------------------------------------------------------- 1 bedroom
-def bedroom_setup(n):
-    img, d = canvas()
-    rng = random.Random(7)
-    d.grad((0, 0, W, 1180), (16, 16, 46), (38, 26, 72))           # wall
-    d.grad((0, 1180, W, H), (28, 20, 52), (8, 7, 20))             # floor
-    d.rect((0, 1168, W, 1186), (30, 22, 58))                      # baseboard
-    # moonlight patch on floor
-    d.poly([(330, 1186), (790, 1186), (930, 1700), (250, 1700)], (120, 120, 210, 26))
-    # window
-    d.rect((260, 280, 820, 880), (54, 46, 100), r=10)
-    d.grad((285, 305, 795, 855), (12, 16, 56), (70, 34, 100))
-    for _ in range(30):
-        x, y = rng.uniform(290, 790), rng.uniform(310, 560)
-        d.circ(x, y, rng.uniform(1, 2.6), (220, 220, 255, rng.randint(90, 220)))
-    d.glow(690, 400, 70, (170, 170, 240), 0.45)
-    d.circ(690, 400, 42, (238, 232, 208))
-    d.circ(706, 390, 34, (24, 22, 66))                            # crescent bite
-    bld = [(285, 590, 380), (380, 500, 470), (470, 620, 560), (560, 450, 660), (660, 540, 745), (745, 600, 795)]
-    dyn = []
-    for i, (x0, top, x1) in enumerate(bld):
-        d.rect((x0, top, x1, 855), (18, 16, 44) if i % 2 else (26, 22, 58))
-        for wy in range(int(top) + 16, 840, 38):
-            for wx in range(int(x0) + 12, int(x1) - 18, 30):
-                if 520 < wx + 14 and wx < 560:          # behind vertical bar
-                    continue
-                if 560 < wy + 18 and wy < 600:          # behind horizontal bar
-                    continue
-                box = (wx, wy, wx + 14, wy + 18)
-                r = rng.random()
-                if r < 0.18:
-                    d.rect(box, (255, 196, 110))
-                else:
-                    d.rect(box, (34, 30, 70))
-                    if r < 0.62:                       # these light up with phone glow
-                        col = (175, 200, 255) if rng.random() < 0.7 else (255, 205, 125)
-                        dyn.append((box, col, rng.randint(4, 62)))
-    d.rect((533, 305, 547, 855), (54, 46, 100))                   # window bars
-    d.rect((285, 573, 795, 587), (54, 46, 100))
-    d.rect((240, 868, 840, 900), (66, 56, 114), r=6)              # sill
-    # curtains
-    d.rect((180, 248, 900, 264), (28, 22, 48), r=6)
-    d.poly([(196, 262), (330, 262), (300, 560), (318, 970), (186, 970)], (80, 34, 90))
-    d.poly([(884, 262), (750, 262), (780, 560), (762, 970), (894, 970)], (80, 34, 90))
-    d.poly([(196, 262), (240, 262), (226, 970), (186, 970)], (96, 44, 106))
-    d.poly([(884, 262), (840, 262), (854, 970), (894, 970)], (96, 44, 106))
-    # lamp glow on wall (before furniture)
-    d.glow(1010, 1000, 260, LAMP, 0.55)
-    # bed (side view)
-    d.rect((118, 1320, 150, 1390), (30, 20, 40))
-    d.rect((818, 1320, 850, 1390), (30, 20, 40))
-    d.rect((80, 930, 152, 1360), (74, 42, 84), r=22)              # headboard
-    d.rect((836, 1060, 890, 1360), (74, 42, 84), r=16)            # footboard
-    d.rect((140, 1250, 860, 1336), (60, 34, 72), r=8)             # frame
-    d.rect((140, 1150, 860, 1262), (118, 112, 160), r=14)         # mattress
-    d.ell((158, 1060, 390, 1168), (150, 150, 196))                # pillow
-    d.circ(272, 1052, 74, (44, 28, 54))                           # hair
-    d.circ(298, 1074, 62, (176, 140, 168))                        # face
-    d.circ(250, 1040, 52, (44, 28, 54))
-    d.arc((304, 1054, 344, 1084), 10, 170, (64, 40, 66), 5)       # closed eye
-    d.arc((260, 1060, 290, 1084), 10, 170, (64, 40, 66), 4)
-    d.arc((300, 1100, 326, 1116), 200, 340, (110, 70, 100), 3)    # mouth
-    d.rect((330, 1076, 862, 1262), (58, 46, 126), r=64)           # blanket
-    d.ell((470, 1030, 780, 1190), (58, 46, 126))                  # body bulge
-    d.ell((740, 1070, 862, 1180), (58, 46, 126))                  # feet
-    d.rect((330, 1086, 430, 1262), (88, 74, 164), r=44)           # fold
-    d.ell((500, 1046, 720, 1100), (72, 60, 146, 180))             # soft highlight
-    # nightstand + lamp
-    d.rect((900, 1100, 1062, 1372), (62, 42, 66), r=8)
-    d.rect((890, 1088, 1072, 1110), (84, 58, 88), r=6)
-    d.rect((914, 1170, 1048, 1176), (48, 32, 52))
-    d.circ(981, 1220, 7, (120, 90, 110))
-    d.rect((1000, 1040, 1028, 1090), (44, 32, 44))
-    d.rect((982, 1080, 1046, 1092), (44, 32, 44), r=4)
-    d.poly([(962, 958), (1066, 958), (1088, 1042), (940, 1042)], (255, 192, 116))
-    d.poly([(962, 958), (1066, 958), (1070, 972), (958, 972)], (255, 222, 160))
-    base = down(img)
-    glow(base, 1014, 1060, 120, LAMP, 0.35)
-    return {"base": base, "dyn": dyn}
+CACHE = ".tts_cache"
+_EDGE_OK = [True]
 
 
-def bedroom_frame(st, f, n):
-    img = st["base"].copy()
-    d = ImageDraw.Draw(img)
-    for box, col, at in st["dyn"]:
-        if f >= at:
-            d.rectangle(box, fill=col)
-    buzzing = (f // 7) % 3 != 2
-    jx = (3 if f % 2 else -3) if buzzing else 0
-    glow(img, 935, 1080, 120, (120, 160, 255), 0.55 + 0.35 * abs(math.sin(f * 0.4)))
-    d.rounded_rectangle((903 + jx, 1072, 967 + jx, 1090), radius=5, fill=(22, 22, 34))
-    d.rounded_rectangle((907 + jx, 1074, 963 + jx, 1087), radius=3, fill=(200, 218, 255))
-    if buzzing:
-        for k in (0, 1):
-            o = 12 + k * 12
-            d.arc((903 + jx - o, 1062 - k * 6, 903 + jx - o + 22, 1100 + k * 6), 120, 240, fill=(200, 215, 255), width=3)
-            d.arc((967 + jx + o - 22, 1062 - k * 6, 967 + jx + o, 1100 + k * 6), -60, 60, fill=(200, 215, 255), width=3)
-    return img
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
-# ---------------------------------------------------------------- 2 close-up
-def closeup_setup(n):
-    img, d = canvas()
-    d.grad((0, 0, W, H), (10, 10, 30), (24, 14, 44))
-    d.rect((740, 220, 1120, 860), (34, 34, 82), r=10)            # window behind
-    d.rect((770, 250, 1120, 830), (22, 24, 62), r=6)
-    d.rect((918, 250, 930, 830), (34, 34, 82))
-    d.ell((80, 1380, 1000, 2320), (46, 40, 92))                   # shoulders
-    d.ell((400, 1360, 680, 1480), (36, 30, 74))                   # collar shadow
-    d.rect((466, 1090, 614, 1440), (120, 128, 176), r=44)         # neck
-    d.ell((284, 820, 340, 950), (110, 116, 168))                  # ears
-    d.ell((740, 820, 796, 950), (110, 116, 168))
-    d.grad((308, 540, 772, 1176), (72, 74, 120), (206, 220, 250), shape="ellipse")  # head, lit from below
-    hair = (28, 20, 40)
-    d.ell((284, 466, 796, 806), hair)
-    d.poly([(290, 640), (336, 640), (326, 910), (292, 870)], hair)
-    d.poly([(790, 640), (744, 640), (754, 910), (788, 870)], hair)
-    fringe = [(330, 700)]
-    for i, x in enumerate(range(330, 760, 43)):
-        fringe.append((x + 21, 790 + (i % 2) * 22))
-        fringe.append((x + 43, 730))
-    fringe += [(760, 700)]
-    d.poly(fringe, hair)
-    d.poly([(300, 560), (250, 470), (360, 520)], hair)            # messy spikes
-    d.poly([(720, 520), (800, 440), (780, 580)], hair)
-    d.poly([(500, 480), (540, 400), (580, 485)], hair)
-    for ex in (446, 634):                                         # eyes wide open
-        d.arc((ex - 62, 760, ex + 62, 826), 200, 340, (26, 20, 38), 11)       # raised brows
-        d.ell((ex - 56, 832, ex + 56, 952), (242, 246, 255))
-        d.circ(ex, 902, 18, (14, 12, 22))
-        d.circ(ex - 7, 894, 5, (255, 255, 255))
-        d.arc((ex - 48, 922, ex + 48, 980), 25, 155, (112, 112, 166), 5)      # tired bags
-    d.arc((516, 960, 566, 1010), 200, 340, (120, 126, 176), 5)    # nose
-    d.ell((514, 1044, 568, 1100), (36, 20, 42))                   # mouth, open
-    d.ell((526, 1074, 556, 1096), (120, 50, 80))
-    base = down(img)
-    glow(base, 540, 1360, 520, (110, 150, 255), 0.5)
-    pimg = base.resize((W * SS, H * SS))
-    p = SD(pimg)
-    p.ell((318, 1350, 436, 1580), (150, 158, 204))                # hands
-    p.ell((644, 1350, 762, 1580), (150, 158, 204))
-    p.rect((392, 1288, 688, 1524), (20, 20, 30), r=32)            # phone back
-    p.rect((404, 1282, 676, 1294), (190, 210, 255), r=4)          # rim light
-    p.rect((420, 1312, 470, 1380), (36, 36, 50), r=14)            # camera bump
-    p.circ(445, 1332, 10, (12, 12, 18))
-    p.circ(445, 1362, 10, (12, 12, 18))
-    p.ell((340, 1380, 420, 1430), (170, 178, 222))                # fingers over edge
-    p.ell((660, 1380, 740, 1430), (170, 178, 222))
-    base = down(pimg)
-    bright = base.copy()
-    glow(bright, 540, 1150, 480, (140, 175, 255), 0.35)
-    return {"base": base, "bright": bright}
+def decode_audio(path, sr=44100):
+    raw = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.int16).astype(np.float32) / 32768
 
 
-def closeup_frame(st, f, n):
-    a = 0.55 + 0.45 * math.sin(f * 0.9) * math.sin(f * 0.37 + 1)
-    return Image.blend(st["base"], st["bright"], max(0, min(1, a)))
+def tts_edge(text, mp3):
+    import edge_tts
+
+    async def run():
+        kw = dict(rate=RATE)
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        if proxy:
+            kw["proxy"] = proxy
+        try:
+            com = edge_tts.Communicate(text, VOICE, boundary="WordBoundary", **kw)
+        except TypeError:
+            com = edge_tts.Communicate(text, VOICE, **kw)
+        marks = []
+        with open(mp3, "wb") as fh:
+            async for ch in com.stream():
+                if ch["type"] == "audio":
+                    fh.write(ch["data"])
+                elif ch["type"] == "WordBoundary":
+                    marks.append((ch["offset"] / 1e7, ch["duration"] / 1e7, ch["text"]))
+        return marks
+    return asyncio.run(run())
 
 
-# ---------------------------------------------------------------- 3 alert
-ALERT_T = {"title": 7, "sub": 13, "big": 24}
+def tts_system(text, out):
+    """Offline fallback. Returns a path ffmpeg can read, or None."""
+    clean = text.replace('"', "")
+    if sys.platform == "darwin" and shutil.which("say"):
+        p = out + ".aiff"
+        subprocess.run(["say", "-r", "160", "-o", p, clean], check=True)
+        return p
+    if sys.platform.startswith("win"):
+        p = out + ".wav"
+        ps = ("Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+              f"$s.Rate=-1; $s.SetOutputToWaveFile('{p}'); $s.Speak(\"{clean}\"); $s.Dispose()")
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
+        return p
+    for exe in ("espeak-ng", "espeak"):
+        if shutil.which(exe):
+            p = out + ".wav"
+            subprocess.run([exe, "-s", "150", "-p", "35", "-w", p, clean], check=True)
+            return p
+    return None
 
 
-def alert_setup(n):
-    img, d = canvas()
-    d.grad((0, 0, W, H), (24, 4, 12), (6, 2, 8))
-    d.rect((112, 252, 968, 1872), (14, 14, 20), r=96)             # phone body
-    d.rect((120, 260, 960, 1864), (30, 30, 40), r=90)
-    d.grad((148, 288, 932, 1836), (30, 6, 16), (10, 3, 8), r=70)  # screen
-    d.rect((440, 306, 640, 346), (6, 6, 8), r=20)                 # notch
-    d.rect((186, 556, 894, 1584), RED, r=40)                      # card border
-    d.rect((192, 562, 888, 1578), (48, 12, 24), r=36)
-    d.rect((300, 1456, 780, 1540), (74, 30, 42), r=42)            # dismiss button
-    d.rect((248, 990, 832, 994), (224, 36, 58, 120))              # divider
-    shell = down(img)
-    # status bar text
-    sd = ImageDraw.Draw(shell)
-    sd.text((200, 336), CLOCK_TEXT.split()[0], font=bold(34), fill=WHITE, anchor="ls")
-    sd.rounded_rectangle((820, 312, 872, 336), radius=6, outline=WHITE, width=3)
-    sd.rectangle((826, 318, 838, 330), fill=RED)
-    sd.rectangle((874, 319, 879, 329), fill=WHITE)
-
-    tri = Image.new("RGBA", (W * SS, H * SS), (0, 0, 0, 0))
-    t = SD(tri)
-    t.poly([(540, 604), (424, 796), (656, 796)], RED)
-    t.rect((529, 664, 551, 744), WHITE, r=8)
-    t.circ(540, 770, 13, WHITE)
-    tri = tri.resize((W, H), Image.LANCZOS)
-
-    stages = []
-    s0 = shell.copy()
-    glow(s0, 540, 720, 130, RED, 0.6)
-    s0.paste(tri, (0, 0), tri)
-    stages.append(s0)
-    s1 = s0.copy()
-    title = render_markup(ALERT_TITLE, 64, 800, stroke=0, shadow=False)
-    s1.paste(title, (540 - title.width // 2, 880 - title.height // 2), title)
-    stages.append(s1)
-    s2 = s1.copy()
-    tracked(ImageDraw.Draw(s2), 540, 958, ALERT_SUB, bold(38), RED, 6)
-    stages.append(s2)
-    s3 = s2.copy()
-    big = render_markup(ALERT_BIG, 100, 690, stroke=0, shadow=False, line_h=1.02)
-    s3.paste(big, (540 - big.width // 2, 1012), big)
-    d3 = ImageDraw.Draw(s3)
-    d3.text((540, 1400), ALERT_SMALL, font=bold(30), fill=(190, 140, 150), anchor="ms")
-    d3.text((540, 1512), ALERT_BUTTON, font=heavy(36), fill=(150, 100, 112), anchor="ms")
-    stages.append(s3)
-    return {"stages": stages}
-
-
-def alert_frame(st, f, n):
-    if f >= ALERT_T["big"]:
-        img = st["stages"][3].copy()
-    elif f >= ALERT_T["sub"]:
-        img = st["stages"][2].copy()
-    elif f >= ALERT_T["title"]:
-        img = st["stages"][1].copy()
+def tts_piece(text):
+    """Returns (audio np.float32 @44.1k, [(start, end, token)]) for one piece of narration."""
+    os.makedirs(CACHE, exist_ok=True)
+    key = hashlib.md5(f"{VOICE}|{RATE}|{text}".encode()).hexdigest()[:16]
+    mp3, js = os.path.join(CACHE, key + ".mp3"), os.path.join(CACHE, key + ".json")
+    marks = None
+    if os.path.exists(mp3) and os.path.exists(js) and os.path.getsize(mp3) > 0:
+        marks = json.load(open(js))
+        audio = decode_audio(mp3)
     else:
-        img = st["stages"][0].copy()
-    pulse = 0.5 + 0.5 * math.sin(f * 0.5)
-    glow(img, 540, 1070, 420, RED, 0.10 + 0.14 * pulse)
-    if f < 3:                                   # screen wakes up
-        img = Image.blend(Image.new("RGB", img.size, BLACK), img, (f + 1) / 4)
-    k = f - ALERT_T["big"]
-    if 0 <= k < 4:                              # red flash on the big reveal
-        img = Image.blend(img, Image.new("RGB", img.size, RED), [0.45, 0.3, 0.15, 0.06][k])
-    return img
+        audio = None
+        if _EDGE_OK[0]:
+            try:
+                marks = tts_edge(text, mp3)
+                if os.path.getsize(mp3) == 0:
+                    raise RuntimeError("empty audio")
+                json.dump(marks, open(js, "w"))
+                audio = decode_audio(mp3)
+            except Exception as e:  # noqa: BLE001
+                print(f"  edge-tts failed ({type(e).__name__}: {e}); using system voice")
+                _EDGE_OK[0] = False
+                marks = None
+        if audio is None:
+            p = tts_system(text, os.path.join(CACHE, key + "_sys"))
+            if p:
+                audio = decode_audio(p)
+            else:
+                print("  no TTS available - narration will be silent")
+                n_words = len(text.split())
+                audio = np.zeros(int(44100 * (0.4 + 0.38 * n_words)), np.float32)
+    # trim the TTS engine's leading/trailing silence (scene timing adds its own pause)
+    loud = np.where(np.abs(audio) > 0.02)[0]
+    s0, e1 = 0, len(audio)
+    if len(loud):
+        s0 = max(0, loud[0] - int(0.05 * 44100))
+        e1 = min(len(audio), loud[-1] + int(0.12 * 44100))
+    units = align_words(text, marks, len(audio) / 44100)
+    audio = audio[s0:e1]
+    sh = s0 / 44100
+    return audio, [(max(0, a - sh), max(0, b - sh), w) for a, b, w in units]
 
 
-# ---------------------------------------------------------------- 4 peephole
-PEEP_C, PEEP_R = (540, 860), 470
-# light state per frame: 1 on, 0 off, 0.5 dim
-PEEP_FLICKER = ([1] * 12 + [0, 0] + [1] * 4 + [0] + [1] * 15 + [0.5, 0.5] + [0] * 5 +
-                [1] * 4 + [0, 1, 0, 0])
-KNOCK_FRAMES = [22, 32, 42]                # local frames of the 3 knocks (audio + shake)
+def align_words(text, marks, dur):
+    """Map edge-tts word boundaries onto the narration's own tokens (keeps punctuation)."""
+    toks = text.split()
+    times = [None] * len(toks)
+    if marks:
+        i = 0
+        for off, d, wt in marks:
+            target = norm(wt)
+            if not target:
+                continue
+            for j in range(i, min(len(toks), i + 8)):
+                acc, k = "", j
+                while k < len(toks) and len(acc) < len(target):
+                    acc += norm(toks[k])
+                    k += 1
+                if acc == target or (norm(toks[j]) and norm(toks[j]) == target):
+                    k = k if acc == target else j + 1
+                    for q in range(j, k):
+                        times[q] = (off + (q - j) * d / (k - j), off + (q - j + 1) * d / (k - j))
+                    i = k
+                    break
+    if all(t is None for t in times):     # no timings at all: spread by word length
+        weights = [len(t) + 2 for t in toks]
+        tot, acc, lead = sum(weights), 0, 0.15
+        span = max(0.5, dur - 0.3)
+        for q, w in enumerate(weights):
+            times[q] = (lead + span * acc / tot, lead + span * (acc + w) / tot)
+            acc += w
+    # fill tokens edge-tts skipped (e.g. "it's") by interpolation
+    for q in range(len(toks)):
+        if times[q] is None:
+            prev_end = next((times[p][1] for p in range(q - 1, -1, -1) if times[p]), 0.1)
+            nxt = next((p for p in range(q + 1, len(toks)) if times[p]), None)
+            nxt_start = times[nxt][0] if nxt is not None else min(dur, prev_end + 0.4)
+            gap = [p for p in range(q, nxt if nxt is not None else len(toks)) if times[p] is None]
+            step = max(0.05, (nxt_start - prev_end) / max(1, len(gap)))
+            for n_, p in enumerate(gap):
+                times[p] = (prev_end + n_ * step, prev_end + (n_ + 1) * step)
+    return [(a, b, tok) for (a, b), tok in zip(times, toks)]
 
 
-def hallway(light):
-    S = 2000
-    img = Image.new("RGB", (S, S))
-    d = SD(img, 2)
+# =====================================================================
+#  SCENE TIMING
+# =====================================================================
+class Scene:
+    def __init__(self, idx, cfg):
+        self.idx, self.cfg = idx, cfg
+        self.visual = cfg["visual"]
+        pieces = re.split(r"<(\d+(?:\.\d+)?)>", cfg["say"])
+        audio, units, t = [], [], 0.0
+        for k, piece in enumerate(pieces):
+            if k % 2 == 1:
+                n = int(float(piece) * 44100)
+                audio.append(np.zeros(n, np.float32))
+                t += n / 44100
+                continue
+            piece = piece.strip()
+            if not piece:
+                continue
+            a, u = tts_piece(piece)
+            audio.append(a)
+            units += [(s + t, e + t, w) for s, e, w in u]
+            t += len(a) / 44100
+        self.voice = np.concatenate(audio) if audio else np.zeros(1, np.float32)
+        self.units = units
+        self.voice_end = len(self.voice) / 44100
+        self.dur = self.voice_end + PAUSE_AFTER_LINE + cfg.get("extra", 0)
+        self.n = int(round(self.dur * FPS))
+        self.dur = self.n / FPS
 
-    def c(on, off):
-        return tuple(int(off[i] + (on[i] - off[i]) * light) for i in range(3))
-    d.poly([(0, 0), (1000, 0), (590, 390), (410, 390)], c((76, 72, 62), (12, 12, 18)))
-    d.poly([(0, 0), (410, 390), (410, 630), (0, 1000)], c((96, 86, 70), (18, 16, 24)))
-    d.poly([(1000, 0), (590, 390), (590, 630), (1000, 1000)], c((82, 74, 60), (15, 14, 20)))
-    d.poly([(0, 1000), (410, 630), (590, 630), (1000, 1000)], c((60, 42, 46), (12, 9, 14)))
-    d.poly([(290, 1000), (470, 630), (530, 630), (710, 1000)], c((118, 32, 42), (26, 8, 12)))
-    d.rect((410, 390, 590, 630), c((64, 58, 50), (10, 10, 14)))
-    d.rect((462, 468, 538, 630), c((54, 34, 28), (8, 6, 8)))
-    d.circ(526, 552, 4, c((200, 170, 90), (30, 26, 20)))
-    # side doors (perspective trapezoids)
-    for xa, xb in ((90, 210), (290, 345)):
-        for side in (0, 1):
-            def top(x): return 0.951 * x
-            def bot(x): return 1000 - 0.902 * x
-            pts = []
-            for x, which in ((xa, 0), (xb, 0), (xb, 1), (xa, 1)):
-                yt, yb = top(x), bot(x)
-                y = yt + 0.30 * (yb - yt) if which == 0 else yb - 0.01 * (yb - yt)
-                pts.append((x if side == 0 else 1000 - x, y))
-            d.poly(pts, c((70, 46, 36), (12, 9, 10)))
-            # number plate
-            mx = (xa + xb) / 2
-            yy = top(mx) + 0.4 * (bot(mx) - top(mx))
-            mx = mx if side == 0 else 1000 - mx
-            d.rect((mx - 8, yy - 6, mx + 8, yy + 6), c((200, 170, 90), (30, 26, 20)))
-    d.ell((440, 150, 560, 192), c((255, 250, 214), (40, 40, 40)))   # ceiling light
-    if light > 0:
-        d.glow(500, 190, 300, (255, 238, 190), 0.55 * light)
-        d.glow(500, 820, 260, (255, 230, 180), 0.18 * light)
-    d.rect((468, 428, 532, 456), RED, r=4)                          # EXIT sign
-    d.glow(500, 442, 70, RED, 0.7)
-    return img
+    def cue(self, spec, default=None):
+        if spec is None:
+            return default
+        if isinstance(spec, (int, float)):
+            return float(spec)
+        m = re.match(r"^(.*?)([+-]\d+(?:\.\d+)?)?$", str(spec))
+        base, off = m.group(1), float(m.group(2) or 0)
+        if base == "end":
+            return self.voice_end + off
+        if base == "start":
+            return off
+        nth = 1
+        if "#" in base:
+            base, nth = base.split("#")
+            nth = int(nth)
+        key, c = norm(base), 0
+        for pass_ in (0, 1):
+            for s, e, w in self.units:
+                if (norm(w) == key) if pass_ == 0 else (key in norm(w)):
+                    c += 1
+                    if c == nth:
+                        return s + off
+            c = 0
+        print(f"  warning: cue '{spec}' not found in scene {self.idx + 1}")
+        return (default if default is not None else self.voice_end * 0.5) + off
 
+    def captions(self):
+        """List of (start_time, markup) caption chunks, 2-4 words each, synced to the voice."""
+        caps = []
+        if self.cfg.get("captions", True):
+            hl = {k.upper(): v for k, v in self.cfg.get("hl", {}).items()}
+            chunk = []
 
-def fisheye(src, D):
-    N = D * 2
-    yy, xx = np.mgrid[0:N, 0:N].astype(np.float32)
-    u = (xx + 0.5) / N * 2 - 1
-    v = (yy + 0.5) / N * 2 - 1
-    r = np.sqrt(u * u + v * v)
-    k = 0.55
-    sc = k + (1 - k) * r * r
-    S = src.width
-    sx = ((u * sc + 1) / 2 * S).clip(0, S - 1).astype(np.int32)
-    sy = ((v * sc + 1) / 2 * S).clip(0, S - 1).astype(np.int32)
-    out = np.asarray(src)[sy, sx].astype(np.float32)
-    rim = 1 - 0.8 * np.clip((r - 0.7) / 0.3, 0, 1) ** 1.5
-    out *= rim[..., None]
-    out[r > 1] = 0
-    return Image.fromarray(out.astype(np.uint8)).resize((D, D), Image.LANCZOS)
+            def flush():
+                if not chunk:
+                    return
+                used, words = False, []
+                for s, e, w in chunk:
+                    up = w.upper()
+                    core = re.sub(r"[^A-Z0-9':]", "", up).strip("'")
+                    if not used and core in hl:
+                        o, c = ("{", "}") if hl[core] == "y" else ("[", "]")
+                        m = re.match(r"^([^A-Z0-9]*)(.*?)([^A-Z0-9]*)$", up)
+                        up = f"{m.group(1)}{o}{m.group(2)}{c}{m.group(3)}"
+                        used = True
+                    words.append(up)
+                caps.append((max(0, chunk[0][0] - 0.05), " ".join(words)))
+                chunk.clear()
 
-
-def peephole_setup(n):
-    img, d = canvas((10, 8, 12))
-    cx, cy = PEEP_C
-    for i in range(14):                                         # dark door wood grain
-        y = 120 + i * 130
-        d.rect((0, y, W, y + 6), (16, 11, 14))
-    d.circ(cx, cy, PEEP_R + 40, (54, 46, 58))                   # brass ring
-    d.circ(cx, cy, PEEP_R + 22, (30, 26, 34))
-    frame = down(img)
-    D = PEEP_R * 2
-    mask = Image.new("L", (D * 2, D * 2), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, D * 2 - 1, D * 2 - 1), fill=255)
-    mask = mask.resize((D, D), Image.LANCZOS)
-    hl = Image.new("RGBA", (D, D), (0, 0, 0, 0))
-    ImageDraw.Draw(hl).arc((40, 40, D - 40, D - 40), 200, 250, fill=(255, 255, 255, 50), width=14)
-    states = {}
-    for lv in (1, 0.5, 0):
-        im = frame.copy()
-        im.paste(fisheye(hallway(lv), D), (cx - PEEP_R, cy - PEEP_R), mask)
-        im.paste(hl, (cx - PEEP_R, cy - PEEP_R), hl)
-        states[lv] = im
-    return {"states": states}
-
-
-def peephole_frame(st, f, n):
-    lv = PEEP_FLICKER[f] if f < len(PEEP_FLICKER) else 0
-    return st["states"][lv].copy()
-
-
-# ---------------------------------------------------------------- 5 building
-COLS = ["A", "B", "C", "D"]
-FLOORS = 6
-
-
-def room_boxes():
-    x0, x1, y0, y1, g = 150, 930, 380, 1340, 14
-    rw = (x1 - x0 - g * (len(COLS) - 1)) / len(COLS)
-    rh = (y1 - y0 - g * (FLOORS - 1)) / FLOORS
-    boxes = {}
-    for r in range(FLOORS):
-        floor = FLOORS - r
-        for c, col in enumerate(COLS):
-            bx = x0 + c * (rw + g)
-            by = y0 + r * (rh + g)
-            boxes[(floor, col)] = (bx, by, bx + rw, by + rh)
-    return boxes
+            for i, u in enumerate(self.units):
+                chunk.append(u)
+                nxt = self.units[i + 1] if i + 1 < len(self.units) else None
+                punct = re.search(r"[.,!?;:\u2026]['\"]?$", u[2]) is not None
+                gap = (nxt[0] - u[1]) if nxt else 9
+                chars = sum(len(w) for _, _, w in chunk)
+                if len(chunk) >= 4 or chars >= 16 or ((punct or gap > 0.35) and len(chunk) >= 2) \
+                        or (punct and nxt and len(chunk) == 1 and nxt[0] - u[1] > 0.5):
+                    flush()
+            flush()
+            # merge single-word leftovers into the previous chunk when possible
+            merged = []
+            for c in caps:
+                if merged and len(c[1].split()) == 1 and len(merged[-1][1].split()) < 4 \
+                        and not re.search(r"[.!?\u2026]$", merged[-1][1]):
+                    merged[-1] = (merged[-1][0], merged[-1][1] + " " + c[1])
+                else:
+                    merged.append(c)
+            caps = merged
+        explicit = self.cfg.get("captions")
+        if isinstance(explicit, list):          # extra timed captions, e.g. KNOCK. KNOCK.
+            for spec, txt in explicit:
+                caps.append((self.cue(spec), txt))
+        return sorted(caps)
 
 
-def stick(d, cx, floor_y, h, color, phone=True, wave_=False):
+# =====================================================================
+#  CHARACTER: Sam
+# =====================================================================
+def draw_sam(d, cx, cy, s=1.0, pose="sit", look=(1, 0), lit=1.0):
+    def sc(c):
+        return tuple(int(v * lit) for v in c)
+    hood, hood_d, skin, pants = sc(HOOD), sc(HOOD_D), sc(SKIN), sc(PANTS)
+    S = s
+    if pose == "sit":                                   # sitting on the bed edge, lower legs hanging
+        d.rect((cx - 70 * S, cy + 330 * S, cx - 14 * S, cy + 440 * S), pants, r=22 * S)
+        d.rect((cx + 14 * S, cy + 330 * S, cx + 70 * S, cy + 440 * S), pants, r=22 * S)
+        d.ell((cx - 86 * S, cy + 420 * S, cx - 6 * S, cy + 462 * S), sc((30, 26, 40)))
+        d.ell((cx + 6 * S, cy + 420 * S, cx + 86 * S, cy + 462 * S), sc((30, 26, 40)))
+    d.ell((cx - 108 * S, cy - 30 * S, cx + 108 * S, cy + 130 * S), hood_d)                 # hood
+    d.rect((cx - 112 * S, cy + 70 * S, cx + 112 * S, cy + 310 * S), hood, r=72 * S)       # torso
+    if pose == "sit":
+        d.ell((cx - 96 * S, cy + 270 * S, cx + 2 * S, cy + 352 * S), pants)            # knees / lap
+        d.ell((cx - 2 * S, cy + 270 * S, cx + 96 * S, cy + 352 * S), pants)
+        d.rect((cx - 62 * S, cy + 205 * S, cx + 62 * S, cy + 268 * S), hood_d, r=22 * S)  # pocket
+        d.rect((cx - 140 * S, cy + 100 * S, cx - 88 * S, cy + 290 * S), hood_d, r=26 * S)
+        d.rect((cx + 88 * S, cy + 100 * S, cx + 140 * S, cy + 290 * S), hood_d, r=26 * S)
+        d.circ(cx - 112 * S, cy + 296 * S, 24 * S, skin)
+        d.circ(cx + 112 * S, cy + 296 * S, 24 * S, skin)
+    d.line([(cx - 22 * S, cy + 84 * S), (cx - 26 * S, cy + 165 * S)], sc((220, 220, 230)), 5 * S)
+    d.line([(cx + 22 * S, cy + 84 * S), (cx + 26 * S, cy + 165 * S)], sc((220, 220, 230)), 5 * S)
+    # head
+    d.circ(cx - 80 * S, cy + 14 * S, 16 * S, skin)
+    d.circ(cx + 80 * S, cy + 14 * S, 16 * S, skin)
+    d.circ(cx, cy, 82 * S, skin)
+    d.ell((cx - 90 * S, cy - 100 * S, cx + 90 * S, cy - 6 * S), sc(HAIR))
+    spikes = [(-80, -40, -110, -60, -60, -70), (-40, -88, -50, -130, -5, -96), (0, -95, 30, -140, 40, -92),
+              (50, -85, 100, -110, 80, -50), (-95, -20, -112, 5, -80, 0)]
+    for a, b, c, e, f_, g in spikes:
+        d.poly([(cx + a * S, cy + b * S), (cx + c * S, cy + e * S), (cx + f_ * S, cy + g * S)], sc(HAIR))
+    fr = [(cx - 86 * S, cy - 30 * S)]
+    for i, x in enumerate(range(-80, 81, 32)):
+        fr.append((cx + (x + 16) * S, cy + (-2 if i % 2 else -14) * S))
+        fr.append((cx + (x + 32) * S, cy - 34 * S))
+    fr.append((cx + 86 * S, cy - 30 * S))
+    d.poly(fr, sc(HAIR))
+    # face
+    lx, ly = look
+    for ex in (-30, 30):
+        d.ell((cx + (ex - 16) * S, cy + (-8) * S, cx + (ex + 16) * S, cy + 32 * S), sc((246, 246, 252)))
+        d.circ(cx + (ex + lx * 7) * S, cy + (12 + ly * 6) * S, 8.5 * S, sc((16, 12, 22)))
+        d.circ(cx + (ex + lx * 7 - 3) * S, cy + (8 + ly * 6) * S, 2.6 * S, (255, 255, 255))
+    d.line([(cx - 46 * S, cy - 22 * S), (cx - 16 * S, cy - 30 * S)], sc(HAIR), 6 * S)
+    d.line([(cx + 16 * S, cy - 30 * S), (cx + 46 * S, cy - 22 * S)], sc(HAIR), 6 * S)
+    d.ell((cx - 9 * S, cy + 46 * S, cx + 9 * S, cy + 62 * S), sc((90, 40, 54)))
+    if pose == "hug":
+        d.ell((cx - 102 * S, cy + 62 * S, cx + 4 * S, cy + 262 * S), pants)               # knees
+        d.ell((cx - 4 * S, cy + 62 * S, cx + 102 * S, cy + 262 * S), pants)
+        d.rect((cx - 126 * S, cy + 140 * S, cx + 126 * S, cy + 200 * S), hood, r=30 * S)  # arms around knees
+        d.circ(cx - 14 * S, cy + 170 * S, 22 * S, skin)
+        d.circ(cx + 14 * S, cy + 170 * S, 22 * S, skin)
+        d.ell((cx - 100 * S, cy + 280 * S, cx - 10 * S, cy + 316 * S), sc((30, 26, 40)))
+        d.ell((cx + 10 * S, cy + 280 * S, cx + 100 * S, cy + 316 * S), sc((30, 26, 40)))
+
+
+def stick(d, cx, floor_y, h, color, phone=True):
     hr = h * 0.12
     head_y = floor_y - h + hr
     hip = floor_y - h * 0.42
@@ -687,124 +772,685 @@ def stick(d, cx, floor_y, h, color, phone=True, wave_=False):
         d.rect((px - h * 0.035, py - h * 0.06, px + h * 0.035, py + h * 0.06), (210, 225, 255), r=2)
 
 
-def building_setup(n):
-    rng = random.Random(11)
+# =====================================================================
+#  SCENE KINDS: setup(scene) -> state ; frame(state, scene, t, f) -> RGB image
+# =====================================================================
+
+# ---------------------------------------------------------------- exterior
+def exterior_setup(sc):
+    rng = random.Random(4)
     img, d = canvas()
-    d.grad((0, 0, W, H), (12, 12, 40), (36, 20, 60))
-    for _ in range(60):
-        d.circ(rng.uniform(0, W), rng.uniform(0, 380), rng.uniform(1, 2.5), (220, 220, 255, rng.randint(60, 200)))
-    d.rect((0, 1380, W, H), (14, 10, 26))                       # ground
-    d.rect((0, 1380, W, 1392), (40, 30, 64))
-    d.rect((110, 330, 970, 1384), (46, 38, 78), r=6)            # building shell
-    d.rect((96, 316, 984, 344), (64, 54, 104), r=6)             # roof ledge
-    d.rect((180, 270, 300, 316), (40, 34, 70))                  # roof boxes
-    d.rect((760, 286, 840, 316), (40, 34, 70))
-    boxes = room_boxes()
-    for (floor, col), (bx, by, ex, ey) in boxes.items():
-        lit = rng.random() < 0.45
-        if lit:
-            d.grad((bx, by, ex, ey), (120, 74, 66), (176, 112, 76))
-            fig = (38, 24, 42)
-        else:
-            d.grad((bx, by, ex, ey), (22, 22, 54), (34, 30, 72))
-            fig = (196, 202, 236)
-        d.rect((bx, ey - 18, ex, ey), (30, 22, 40))             # floor strip
-        rw = ex - bx
-        if rng.random() < 0.5:                                  # tiny bed
-            d.rect((bx + 10, ey - 46, bx + 10 + rw * 0.36, ey - 18), (70, 50, 100) if not lit else (110, 60, 70), r=4)
-        else:                                                   # tiny lamp
-            lx = ex - 22
-            d.rect((lx - 2, ey - 50, lx + 2, ey - 18), (40, 30, 40))
-            d.poly([(lx - 12, ey - 50), (lx + 12, ey - 50), (lx + 8, ey - 64), (lx - 8, ey - 64)], (255, 200, 120) if lit else (90, 80, 110))
-        d.rect((ex - 46, ey - 92, ex - 22, ey - 18), (60, 40, 46) if lit else (40, 34, 66))  # door
-        fx = bx + rw * rng.uniform(0.45, 0.62)
-        if (floor, col) == (YOU_FLOOR, YOU_COL):
-            fx = bx + rw * 0.5
-        stick(d, fx, ey - 18, (ey - by) * 0.62, fig)
-    # floor numbers + column letters
-    lab = down(img)
-    ld = ImageDraw.Draw(lab)
-    for floor in range(1, FLOORS + 1):
-        bx, by, ex, ey = boxes[(floor, "A")]
-        ld.text((70, (by + ey) / 2), str(floor), font=heavy(40), fill=(140, 130, 190), anchor="mm")
-    for col in COLS:
-        bx, by, ex, ey = boxes[(1, col)]
-        ld.text(((bx + ex) / 2, 1436), col, font=heavy(40), fill=(140, 130, 190), anchor="mm")
-    # highlight YOU room
-    bx, by, ex, ey = boxes[(YOU_FLOOR, YOU_COL)]
-    glow(lab, (bx + ex) / 2, (by + ey) / 2, 150, BLUE, 0.45)
-    ld = ImageDraw.Draw(lab)
-    ld.rounded_rectangle((bx - 6, by - 6, ex + 6, ey + 6), radius=10, outline=BLUE, width=7)
-    pf = heavy(38)
-    tw = pf.getlength(YOU_LABEL)
-    cx = (bx + ex) / 2
-    pill = (cx - tw / 2 - 26, by - 92, cx + tw / 2 + 26, by - 30)
-    ld.rounded_rectangle(pill, radius=31, fill=BLUE)
-    ld.polygon([(cx - 14, by - 31), (cx + 14, by - 31), (cx, by - 12)], fill=BLUE)
-    ld.text((cx, by - 61), YOU_LABEL, font=pf, fill=WHITE, anchor="mm")
-    q = render_markup("[?]", 76, 200, stroke=6, shadow=False)
-    others = [k for k in boxes if k != (YOU_FLOOR, YOU_COL)]
-    rng.shuffle(others)
-    qs = []
-    for i, key in enumerate(others):
-        bx, by, ex, ey = boxes[key]
-        qs.append((bx + (ex - bx) * 0.32, by + (ey - by) * 0.36, 8 + i * 2))
-    return {"base": lab, "q": q, "qs": qs, "focus": (W / 2, (by + ey) / 2),
-            "you": boxes[(YOU_FLOOR, YOU_COL)]}
+    d.grad((0, 0, W, 1600), (8, 10, 32), (44, 24, 72))
+    for _ in range(70):
+        d.circ(rng.uniform(0, W), rng.uniform(0, 900), rng.uniform(1, 2.6), (220, 220, 255, rng.randint(60, 210)))
+    d.glow(860, 250, 80, (170, 170, 240), 0.45)
+    d.circ(860, 250, 48, (238, 232, 208))
+    d.circ(878, 238, 40, (20, 16, 50))
+    for bx0, by, bx1, col in ((0, 760, 175, (20, 18, 44)), (905, 660, W, (24, 20, 50))):
+        d.rect((bx0, by, bx1, 1600), col)
+        for wy in range(by + 40, 1540, 90):
+            for wx in range(bx0 + 24, bx1 - 30, 60):
+                d.rect((wx, wy, wx + 26, wy + 34), (30, 28, 62))
+    # main building
+    x0, x1, top, base, fh = 180, 900, 470, 1580, 180
+    d.rect((250, 340, 370, 452), (36, 24, 40), r=8)                       # water tank
+    d.rect((262, 452, 272, 470), (36, 24, 40))
+    d.rect((348, 452, 358, 470), (36, 24, 40))
+    d.rect((700, 380, 708, 452), (36, 24, 40))                            # antenna
+    d.grad((x0, top, x1, base), (122, 54, 50), (84, 36, 42))
+    for _ in range(170):                                                  # a few flat bricks
+        bx, by = rng.uniform(x0, x1 - 40), rng.uniform(top, base - 14)
+        d.rect((bx, by, bx + 38, by + 14), (150, 74, 64, 34) if rng.random() < 0.5 else (60, 22, 30, 40), r=3)
+    d.rect((160, 448, 920, 492), (74, 40, 48), r=6)                       # roof ledge
+    windows = {}
+    for floor in range(1, 7):
+        ft = base - floor * fh
+        d.rect((x0, ft + fh - 12, x1, ft + fh - 2), (136, 66, 58))        # floor band
+        for ci, (col, cx) in enumerate(zip("ABC", (330, 540, 750))):
+            if floor == 1 and col == "B":
+                continue
+            wb = (cx - 64, ft + 30, cx + 64, ft + 142)
+            windows[f"{floor}{col}"] = wb
+            d.rect((wb[0] - 10, wb[1] - 10, wb[2] + 10, wb[3] + 16), (62, 30, 38), r=6)
+            if f"{floor}{col}" == "4A":
+                d.grad(wb, (255, 214, 140), (255, 160, 70))
+                d.rect((wb[0], wb[1], wb[0] + 26, wb[3]), (200, 90, 80))  # curtains
+                d.rect((wb[2] - 26, wb[1], wb[2], wb[3]), (200, 90, 80))
+            else:
+                d.grad(wb, (26, 28, 64), (40, 34, 78))
+                d.poly([(wb[0] + 20, wb[3]), (wb[0] + 70, wb[1]), (wb[0] + 92, wb[1]), (wb[0] + 42, wb[3])],
+                       (255, 255, 255, 14))
+            d.rect((cx - 3, wb[1], cx + 3, wb[3]), (62, 30, 38))
+            d.rect((wb[0] - 14, wb[3] + 8, wb[2] + 14, wb[3] + 20), (150, 110, 110), r=4)
+    # entrance
+    d.rect((470, 1446, 610, base), (40, 24, 32), r=6)
+    d.rect((486, 1462, 594, base), (70, 54, 70), r=4)
+    d.rect((496, 1472, 584, 1530), (255, 200, 120, 90), r=4)
+    d.rect((440, 1408, 640, 1446), (120, 22, 36), r=10)
+    d.text((540, 1428), "MAPLE COURT", ("bold", 22), (255, 230, 220))
+    # street
+    d.rect((0, 1580, W, 1650), (46, 40, 68))
+    d.rect((0, 1650, W, H), (16, 14, 28))
+    for x in range(40, W, 200):
+        d.rect((x, 1780, x + 110, 1792), (70, 64, 90), r=6)
+    d.rect((84, 1150, 98, 1582), (34, 30, 44))
+    d.rect((58, 1128, 124, 1158), (34, 30, 44), r=10)
+    d.rect((66, 1156, 116, 1168), (255, 214, 150), r=6)
+    base_img = down(img)
+    glow(base_img, 91, 1180, 140, LAMP, 0.5)
+    glow(base_img, 330, 1000, 150, LAMP, 0.55)
+    flash = base_img.copy()
+    wb = windows["4A"]
+    glow(flash, (wb[0] + wb[2]) / 2, (wb[1] + wb[3]) / 2, 140, (120, 170, 255), 0.85)
+    return {"base": base_img, "flash": flash, "t_flash": sc.cue(sc.visual.get("flash"), 0.5),
+            "focus": ((wb[0] + wb[2]) / 2, (wb[1] + wb[3]) / 2)}
 
 
-Q_POP = [0.3, 0.8, 1.25, 1.05, 1.0]
+def exterior_frame(st, sc, t, f):
+    if t < st["t_flash"]:
+        return st["base"].copy()
+    k = t - st["t_flash"]
+    a = min(1, k / 0.15) * (0.65 + 0.35 * math.sin(k * 9))
+    return Image.blend(st["base"], st["flash"], max(0, min(1, a)))
 
 
-def building_frame(st, f, n):
-    img = st["base"].copy()
-    for x, y, at in st["qs"]:
-        k = f - at
-        if k < 0:
+# ---------------------------------------------------------------- chat
+AREA_TOP, AREA_BOT = 458, 1395
+
+
+def is_emoji(ch):
+    o = ord(ch)
+    return o >= 0x1F300 or 0x2600 <= o <= 0x27BF
+
+
+def text_runs(d, x, y, text, f, fill, size):
+    """Draw text with vector hearts for heart emoji. y is the baseline."""
+    for ch in text:
+        if is_emoji(ch):
+            heart(d, x + size * 0.55, y - size * 0.38, size * 0.48, HEARTS.get(ch, YELLOW))
+            x += size * 1.1
+        elif ch == "\ufe0f":
             continue
-        s = Q_POP[k] if k < len(Q_POP) else 1.0 + 0.04 * math.sin((f + at) * 0.5)
-        q = st["q"]
-        sp = q.resize((int(q.width * s), int(q.height * s)), Image.BILINEAR)
-        img.paste(sp, (int(x - sp.width / 2), int(y - sp.height / 2)), sp)
+        else:
+            d.text((x, y), ch, font=f, fill=fill, anchor="ls")
+            x += f.getlength(ch)
+    return x
+
+
+def text_len(text, f, size):
+    return sum(size * 1.1 if is_emoji(c) else (0 if c == "\ufe0f" else f.getlength(c)) for c in text)
+
+
+def wrap(text, f, size, max_w):
+    lines = []
+    for para in text.split("\n"):
+        cur = ""
+        for w in para.split(" "):
+            test = (cur + " " + w).strip()
+            if cur and text_len(test, f, size) > max_w:
+                lines.append(cur)
+                cur = w
+            else:
+                cur = test
+        lines.append(cur)
+    return lines
+
+
+def msg_sprite(m, dots=0):
+    """Render one chat element at 2x then downscale. Returns RGBA sprite placed at x=0 of an 880px column."""
+    S = 2
+    CW = 880
+    typ = m["type"]
+    if typ == "7c":
+        m = dict(m, frm="7C")
+    if typ in ("divider", "sys"):
+        size = 26 if typ == "divider" else 28
+        f = semi(size * S)
+        tw = f.getlength(m["text"])
+        h = 64 if typ == "sys" else 50
+        img = Image.new("RGBA", (CW * S, h * S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        if typ == "sys":
+            d.rounded_rectangle(((CW * S - tw) / 2 - 26 * S, 6 * S, (CW * S + tw) / 2 + 26 * S, (h - 6) * S),
+                                radius=26 * S, fill=(52, 46, 80))
+        d.text((CW * S / 2, h * S / 2), m["text"], font=f, fill=(190, 186, 214), anchor="mm")
+        return img.resize((CW, h), Image.LANCZOS)
+    size = 36
+    f = semi(size * S) if typ != "7c" else bold(size * S)
+    maxw = 560
+    if typ == "typing":
+        lines, bw, bh = [], 150, 76
+    else:
+        lines = wrap(m["text"], f, size * S, maxw * S)
+        bw = max(text_len(l, f, size * S) for l in lines) / S + 52
+        bh = len(lines) * 48 + 36
+    name = m.get("name", m.get("frm", ""))
+    show_name = typ in ("in", "typing", "7c")
+    name_h = 40 if show_name else 0
+    h = int(bh + name_h + 6)
+    img = Image.new("RGBA", (CW * S, h * S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    if typ == "out":
+        bx0 = CW - bw
+    else:
+        bx0 = 92
+        frm = m.get("frm", "")
+        col = m.get("color", UNIT_COLORS.get(frm, (150, 150, 200)))
+        av_fill = (30, 8, 14) if frm == "7C" else tuple(int(c * 0.55) for c in col)
+        ay = (name_h + bh - 34) * S
+        d.ellipse((8 * S, ay - 34 * S, 76 * S, ay + 34 * S), fill=av_fill,
+                  outline=RED if frm == "7C" else None, width=3 * S)
+        d.text((42 * S, ay), frm, font=bold(24 * S), fill=RED if frm == "7C" else WHITE, anchor="mm")
+        if show_name:
+            d.text((bx0 * S + 8 * S, 30 * S), "7C" if typ in ("7c", "typing") and frm == "7C" else name,
+                   font=bold(26 * S), fill=col, anchor="ls")
+    by0 = name_h
+    if typ == "7c":
+        d.rounded_rectangle((bx0 * S, by0 * S, (bx0 + bw) * S, (by0 + bh) * S), radius=30 * S,
+                            fill=(46, 8, 18), outline=RED, width=3 * S)
+    elif typ == "out":
+        d.rounded_rectangle((bx0 * S, by0 * S, (bx0 + bw) * S, (by0 + bh) * S), radius=30 * S, fill=(40, 110, 230))
+    else:
+        d.rounded_rectangle((bx0 * S, by0 * S, (bx0 + bw) * S, (by0 + bh) * S), radius=30 * S, fill=(48, 44, 76))
+    if typ == "typing":
+        for i in range(3):
+            c = (230, 230, 240) if i == dots else (120, 116, 150)
+            cx = (bx0 + 42 + i * 33) * S
+            d.ellipse((cx - 10 * S, (by0 + 38 - 10) * S, cx + 10 * S, (by0 + 38 + 10) * S), fill=c)
+    for i, l in enumerate(lines):
+        text_runs(d, (bx0 + 26) * S, (by0 + 18 + 36 + i * 48) * S, l, f, WHITE, size * S)
+    return img.resize((CW, h), Image.LANCZOS)
+
+
+def chat_setup(sc):
+    v = sc.visual
+    img, d = canvas()
+    morning = v.get("morning")
+    if morning:
+        d.grad((0, 0, W, H), (255, 190, 120), (150, 80, 110))
+    else:
+        d.grad((0, 0, W, H), (14, 12, 34), (30, 16, 46))
+    d.rect((54, 196, 1026, 1888), (12, 12, 18), r=96)
+    d.rect((62, 204, 1018, 1880), (34, 34, 46), r=90)
+    d.grad((76, 218, 1004, 1866), (22, 20, 42) if morning else (14, 14, 32), (18, 14, 34), r=78)
+    d.rect((440, 236, 640, 272), (4, 4, 8), r=18)                                  # notch
+    d.rect((76, 290, 1004, 440), (26, 24, 48))                                    # header
+    d.rect((76, 440, 1004, 442), (60, 56, 92))
+    d.line([(130, 340), (112, 365), (130, 390)], (150, 160, 255), 6)              # back chevron
+    av_txt, av_col = v.get("avatar", ("?", (90, 90, 120)))
+    d.circ(206, 365, 46, av_col)
+    if av_txt == "7C":
+        d.d.ellipse(d.B((160, 319, 252, 411)), outline=RED, width=6)
+    d.text((206, 365), av_txt, ("heavy", 34 if len(av_txt) > 1 else 40), RED if av_txt == "7C" else WHITE)
+    d.text((276, 352), v["title"], ("bold", 42), WHITE, anchor="ls")
+    d.text((276, 400), v.get("sub", ""), ("semi", 28), (150, 146, 180), anchor="ls")
+    d.circ(930, 365, 10, (150, 160, 255))
+    d.circ(930, 365, 4, (26, 24, 48))
+    d.rect((106, 1748, 860, 1824), (40, 38, 62), r=38)                            # input bar
+    d.text((150, 1797), "Message", ("semi", 32), (120, 116, 150), anchor="ls")
+    d.circ(930, 1786, 38, (64, 110, 230))
+    d.poly([(916, 1772), (948, 1786), (916, 1800)], WHITE)
+    base = down(img)
+    bd = ImageDraw.Draw(base)
+    bd.text((128, 268), sc.cfg["clock"].split()[0], font=bold(28), fill=WHITE, anchor="ls")
+    bd.rounded_rectangle((900, 248, 946, 270), radius=6, outline=WHITE, width=3)
+    bd.rectangle((905, 253, 930, 265), fill=WHITE)
+    if morning:
+        glow(base, 980, 120, 520, (255, 190, 120), 0.35)
+    items = []
+    for m in v.get("history", []):
+        items.append({"m": m, "t0": None, "t1": None, "spr": msg_sprite(m)})
+    for m in v.get("msgs", []):
+        it = {"m": m, "t0": sc.cue(m.get("at"), 0.2), "t1": sc.cue(m.get("until")), "spr": msg_sprite(m)}
+        if m["type"] == "typing":
+            it["frames"] = [msg_sprite(m, i) for i in range(3)]
+        items.append(it)
+    return {"base": base, "items": items}
+
+
+def chat_frame(st, sc, t, f):
+    img = st["base"].copy()
+    layer = Image.new("RGBA", (W, AREA_BOT - AREA_TOP), (0, 0, 0, 0))
+    vis = []
+    for it in st["items"]:
+        if it["t0"] is not None and t < it["t0"]:
+            continue
+        if it["t1"] is not None and t >= it["t1"]:
+            continue
+        p = 1.0 if it["t0"] is None else min(1, (t - it["t0"]) / 0.28)
+        e = 1 - (1 - p) ** 3
+        spr = it["frames"][int(t * 6) % 3] if "frames" in it else it["spr"]
+        vis.append((spr, e, it["m"]["type"]))
+    y = layer.height
+    gap = 20
+    for spr, e, typ in reversed(vis):
+        y -= (spr.height + gap) * e
+        dx = int((1 - e) * (60 if typ == "out" else -60 if typ not in ("sys", "divider") else 0))
+        dy = int((1 - e) * 40)
+        layer.paste(with_alpha(spr, e), (100 + dx, int(y) + dy), with_alpha(spr, e))
+    img.paste(layer, (0, AREA_TOP), layer)
     return img
 
 
-# ---------------------------------------------------------------- 6 ending
-def ending_setup(n):
-    txt = red_glow_sprite(render_markup(ENDING_TEXT, 150, 900, stroke=0, shadow=False, line_h=1.02))
-    return {"txt": txt}
+# ---------------------------------------------------------------- building cutaway
+COLS = "ABC"
 
 
-def ending_frame(st, f, n):
-    img = Image.new("RGB", (W, H), (4, 2, 6))
-    paste_pop(img, st["txt"], W / 2, 900, f - 4)
+def cut_rooms(base_y, fh=170):
+    x0, x1, wall, gap = 110, 970, 0, 14
+    rw = (x1 - x0 - 2 * gap) / 3
+    rooms = {}
+    for floor in range(1, 7):
+        top = base_y - floor * fh
+        for c, col in enumerate(COLS):
+            bx = x0 + c * (rw + gap)
+            rooms[f"{floor}{col}"] = (bx, top + 4, bx + rw, top + fh - 14)
+    return rooms
+
+
+def draw_cutaway(d, rooms, base_y, lit, figures, rng):
+    """lit: set of room names that are lit."""
+    d.rect((90, base_y - 6 * 170 - 30, 990, base_y + 8), (58, 48, 92), r=8)       # building shell
+    d.rect((80, base_y - 6 * 170 - 40, 1000, base_y - 6 * 170 - 12), (76, 64, 116), r=8)  # roof slab
+    for name, (bx, by, ex, ey) in rooms.items():
+        on = name in lit
+        if on:
+            d.grad((bx, by, ex, ey), (128, 82, 66), (186, 120, 80))
+            fig = (40, 26, 44)
+        else:
+            d.grad((bx, by, ex, ey), (20, 20, 50), (32, 28, 66))
+            fig = (176, 182, 222)
+        d.rect((bx, ey - 16, ex, ey), (34, 26, 46))
+        rw = ex - bx
+        r2 = random.Random(name)
+        if name == "4A":
+            d.rect((bx + 18, ey - 52, bx + rw * 0.62, ey - 16), (90, 64, 120), r=6)   # bed
+            if on:
+                glow(d.img, (bx + rw * 0.8) * SS, (ey - 70) * SS, 50 * SS, LAMP, 0.8)
+            d.rect((ex - 34, ey - 58, ex - 30, ey - 16), (40, 30, 40))
+            d.poly([(ex - 46, ey - 58), (ex - 18, ey - 58), (ex - 24, ey - 76), (ex - 40, ey - 76)], LAMP)
+            draw_sam(d, bx + rw * 0.36, ey - 128, 0.22, pose="sit", look=(0, 1))
+            d.glow(bx + rw * 0.36 + 10, ey - 78, 22, (130, 170, 255), 0.7)
+        elif figures == "sleep":
+            d.rect((bx + 16, ey - 50, bx + rw * 0.72, ey - 16), (80, 62, 116) if not on else (130, 70, 80), r=6)
+            d.ell((bx + 22, ey - 66, bx + 70, ey - 46), (200, 200, 226))
+            d.circ(bx + 50, ey - 62, 13, fig)
+            d.rect((bx + 62, ey - 66, bx + rw * 0.72, ey - 44), (98, 80, 150) if not on else (150, 90, 100), r=10)
+            for k in range(3):
+                d.text((bx + rw * 0.78 + k * 12, ey - 74 - k * 16), "z", ("bold", 18 + k * 4), (170, 176, 220))
+        else:
+            if r2.random() < 0.5:
+                d.rect((bx + 14, ey - 46, bx + rw * 0.38, ey - 16), (70, 50, 100) if not on else (120, 64, 74), r=5)
+            d.rect((ex - 44, ey - 96, ex - 18, ey - 16), (60, 40, 46) if on else (40, 34, 66))
+            stick(d, bx + rw * r2.uniform(0.5, 0.62), ey - 16, (ey - by) * 0.66, fig)
+        d.text((bx + 14, by + 22), name, ("heavy", 24), (255, 255, 255, 170) if on else (150, 150, 200), anchor="ls")
+
+
+def cutaway_setup(sc):
+    v = sc.visual
+    rng = random.Random(9)
+    if v.get("mode") == "pan":
+        TH = 2960
+        img, d = canvas(h=TH)
+        d.grad((0, 0, W, TH), (6, 6, 22), (34, 22, 62))
+        for _ in range(140):
+            d.circ(rng.uniform(0, W), rng.uniform(0, 1700), rng.uniform(1, 2.6), (220, 220, 255, rng.randint(50, 200)))
+        base_y = 2800
+        rooms = cut_rooms(base_y)
+        roof = base_y - 6 * 170 - 40
+        # empty roof: access hut with a red sliver under the door
+        d.rect((690, roof - 150, 850, roof), (30, 26, 48), r=6)
+        d.rect((730, roof - 116, 800, roof), (16, 12, 24), r=4)
+        d.rect((730, roof - 6, 800, roof), RED)
+        d.glow(765, roof - 4, 46, RED, 0.6)
+        d.rect((220, roof - 70, 228, roof), (30, 26, 48))
+        d.rect((120, roof - 24, 960, roof), (44, 38, 72))
+        draw_cutaway(d, rooms, base_y, {"4A"}, "sleep", rng)
+        d.rect((0, base_y + 8, W, TH), (14, 10, 24))
+        for floor in range(1, 7):
+            bx, by, ex, ey = rooms[f"{floor}A"]
+            d.text((52, (by + ey) / 2), str(floor), ("heavy", 40), (150, 140, 200))
+        d.text((52, roof - 85), "7?", ("heavy", 40), (120, 30, 44))
+        tall = down(img)
+        return {"tall": tall, "t_end": sc.cue(v.get("pan_end"), sc.voice_end), "pan": True}
+    # lights-out mode
+    base_y = 1440
+    rooms = cut_rooms(base_y)
+    imgs = {}
+    for state in ("lit", "dark"):
+        img, d = canvas()
+        d.grad((0, 0, W, H), (8, 8, 26), (30, 18, 54))
+        for _ in range(60):
+            d.circ(rng.uniform(0, W), rng.uniform(0, 340), rng.uniform(1, 2.4), (220, 220, 255, rng.randint(50, 200)))
+        d.rect((0, base_y + 8, W, H), (14, 10, 24))
+        lit = set(rooms) if state == "lit" else {"4A"}
+        draw_cutaway(d, rooms, base_y, lit, "stand", rng)
+        imgs[state] = down(img)
+    # schedule: top floor first, left to right; 2B last
+    last = v.get("last", "2B")
+    t_last_cue = sc.cue(v.get("last_cue"), sc.voice_end * 0.7)
+    order = [f"{fl}{c}" for fl in range(6, 0, -1) for c in COLS if f"{fl}{c}" not in ("4A", last)]
+    t0, t1 = 0.35, max(0.8, t_last_cue - 0.25)
+    off_at = {name: t0 + (t1 - t0) * i / max(1, len(order) - 1) for i, name in enumerate(order)}
+    off_at[last] = sc.cue(v.get("last_off"), sc.voice_end)
+    return {"imgs": imgs, "rooms": rooms, "off_at": off_at, "last": last, "t_last_cue": t_last_cue, "pan": False,
+            "focus": (540, 900)}
+
+
+def cutaway_frame(st, sc, t, f):
+    if st["pan"]:
+        tall = st["tall"]
+        p = min(1, max(0, (t - 0.25) / max(0.3, st["t_end"] - 0.25)))
+        e = p * p * (3 - 2 * p)
+        y0 = (tall.height - H) * (1 - e) + 300 * e
+        return tall.crop((0, int(y0), W, int(y0) + H))
+    img = st["imgs"]["dark"].copy()
+    lit_img = st["imgs"]["lit"]
+    for name, box in st["rooms"].items():
+        if name == "4A":
+            continue
+        ta = st["off_at"][name]
+        if t < ta or (t - ta < 0.12 and int((t - ta) * 40) % 2 == 0):      # quick flicker as it dies
+            b = tuple(int(v) for v in box)
+            img.paste(lit_img.crop(b), b[:2])
+    last = st["rooms"][st["last"]]
+    if st["t_last_cue"] - 0.3 <= t < st["off_at"][st["last"]] + 0.6:
+        a = int(140 + 110 * math.sin(t * 10))
+        d = ImageDraw.Draw(img, "RGBA")
+        d.rounded_rectangle((last[0] - 6, last[1] - 6, last[2] + 6, last[3] + 6), radius=10,
+                            outline=RED + (max(0, min(255, a)),), width=6)
+    return img
+
+
+# ---------------------------------------------------------------- rule card
+def rule_setup(sc):
+    v = sc.visual
+    img, d = canvas()
+    d.grad((0, 0, W, H), (16, 8, 24), (4, 2, 10))
+    bg = down(img)
+    glow(bg, 540, 900, 420, RED, 0.22)
+    CWd, CHt = 900, 900
+    card = Image.new("RGBA", (CWd * SS, CHt * SS), (0, 0, 0, 0))
+    c = SD(card)
+    c.rect((10, 10, CWd - 10, CHt - 10), RED, r=46)
+    c.rect((22, 22, CWd - 22, CHt - 22), (26, 8, 18), r=36)
+    card = card.resize((CWd, CHt), Image.LANCZOS)
+    cd = ImageDraw.Draw(card)
+    cd.text((CWd / 2, 190), f"RULE {v['num']}", font=heavy(130), fill=RED, anchor="ms")
+    cd.rectangle((CWd / 2 - 160, 236, CWd / 2 + 160, 242), fill=(224, 36, 58, 140))
+    body = render_markup(v["text"], 92, 740, stroke=0, shadow=False, line_h=1.06, max_h=520)
+    card.paste(body, (int(CWd / 2 - body.width / 2), int(560 - body.height / 2)), body)
+    cd.text((CWd / 2, CHt - 60), "\u2014 7C", font=bold(40), fill=(170, 130, 140), anchor="ms")
+    card = colored_glow(card, RED, radius=30, strength=0.9)
+    return {"bg": bg, "card": card, "focus": (540, 880)}
+
+
+def rule_frame(st, sc, t, f):
+    img = st["bg"].copy()
+    paste_pop(img, st["card"], 540, 880, f - 1)
+    return img
+
+
+# ---------------------------------------------------------------- elevator
+def elevator_setup(sc):
+    v = sc.visual
+    img, d = canvas()
+    d.grad((0, 0, W, H), (14, 12, 28), (30, 22, 46))
+    d.rect((0, 1840, W, H), (20, 16, 30))
+    d.rect((160, 830, 920, H), (64, 64, 84), r=12)
+    d.grad((196, 866, 884, H), (92, 96, 122), (50, 52, 70))
+    d.rect((536, 866, 544, H), (28, 28, 40))
+    d.poly([(260, 900), (330, 900), (250, 1700), (220, 1700)], (255, 255, 255, 14))
+    d.poly([(620, 900), (660, 900), (600, 1700), (580, 1700)], (255, 255, 255, 10))
+    d.rect((300, 360, 780, 740), (54, 54, 70), r=34)
+    d.rect((322, 382, 758, 718), (6, 4, 8), r=24)
+    d.rect((950, 1080, 1020, 1280), (54, 54, 70), r=12)
+    d.circ(985, 1140, 20, (120, 30, 40))
+    d.circ(985, 1220, 20, (60, 60, 76))
+    base = down(img)
+    bd = ImageDraw.Draw(base)
+    bd.text((620, 552), "8", font=mono(300), fill=(46, 8, 14), anchor="mm")
+    t_start = sc.cue(v.get("start"), 1.0)
+    t7 = sc.cue(v.get("seven"), sc.voice_end - 0.5)
+    step = min(0.34, max(0.12, (t7 - 0.3 - t_start) / 6))
+    return {"base": base, "t_start": t_start, "t7": t7, "step": step, "focus": (540, 560)}
+
+
+def elevator_frame(st, sc, t, f):
+    img = st["base"].copy()
+    if t >= st["t7"]:
+        num = 7
+    elif t < st["t_start"]:
+        num = 1
+    else:
+        num = min(6, 1 + int((t - st["t_start"]) / st["step"]))
+    moving = st["t_start"] <= t < st["t7"]
+    k = t - st["t7"]
+    hot = num == 7
+    strength = 0.55 if not hot else 0.9 + 0.1 * math.sin(k * 20)
+    glow(img, 580, 552, 230 if hot else 180, RED, strength)
+    d = ImageDraw.Draw(img)
+    if not (hot and 0 <= k < 0.3 and int(k * 20) % 2):
+        d.text((620, 552), str(num), font=mono(300), fill=(255, 60, 80) if hot else RED, anchor="mm")
+    if moving and int(t * 4) % 2 == 0 or (not moving and not hot):
+        d.polygon([(400, 600), (470, 600), (435, 520)], fill=RED)
+    return img
+
+
+# ---------------------------------------------------------------- bedroom
+def flicker_windows(dur, seed):
+    rng = random.Random(seed)
+    out, t = [], 0.5
+    while t < dur - 0.4:
+        t += rng.uniform(0.35, 1.1)
+        n = rng.randint(1, 3)
+        for _ in range(n):
+            ln = rng.uniform(0.05, 0.14)
+            out.append((t, t + ln, rng.choice([0.15, 0.35, 0.5])))
+            t += ln + rng.uniform(0.04, 0.1)
+    return [w for w in out if w[1] < dur]
+
+
+def flicker_level(t, wins):
+    for a, b, lv in wins:
+        if a <= t < b:
+            return lv
+    return 1.0
+
+
+def bedroom_draw(pose, lamp, shadows):
+    img, d = canvas()
+    d.grad((0, 0, W, 1262), (20, 18, 48), (40, 28, 72))
+    d.grad((0, 1262, W, H), (30, 22, 50), (8, 7, 20))
+    d.rect((0, 1250, W, 1268), (34, 26, 60))
+    # window w/ blinds
+    d.rect((300, 330, 620, 640), (54, 46, 100), r=8)
+    d.grad((316, 346, 604, 624), (14, 16, 52), (52, 30, 86))
+    for y in range(352, 620, 26):
+        d.rect((316, y, 604, y + 12), (60, 52, 108, 200))
+    # door
+    d.rect((744, 560, 1020, 1262), (52, 38, 62), r=6)
+    d.rect((762, 576, 1002, 1258), (82, 56, 74), r=4)
+    d.rect((790, 610, 974, 880), (72, 48, 66), r=8)
+    d.rect((790, 920, 974, 1210), (72, 48, 66), r=8)
+    d.circ(796, 950, 13, (210, 176, 110))
+    d.rect((762, 1252, 1002, 1264), (255, 226, 170))                       # light gap under door
+    d.poly([(762, 1268), (1002, 1268), (1050, 1340), (720, 1340)], (255, 220, 160, 30))
+    if shadows:
+        d.rect((832, 1252, 872, 1264), (16, 10, 16))
+        d.rect((898, 1252, 938, 1264), (16, 10, 16))
+        d.poly([(832, 1268), (872, 1268), (884, 1340), (826, 1340)], (8, 6, 12, 120))
+        d.poly([(898, 1268), (938, 1268), (954, 1340), (894, 1340)], (8, 6, 12, 120))
+    # nightstand + lamp
+    d.rect((30, 1080, 200, 1300), (64, 44, 68), r=8)
+    d.rect((20, 1068, 210, 1090), (86, 60, 90), r=6)
+    d.rect((106, 1000, 122, 1070), (44, 32, 44))
+    d.rect((80, 1056, 148, 1070), (44, 32, 44), r=4)
+    shade = tuple(int(c * (0.35 + 0.65 * lamp)) for c in LAMP)
+    d.poly([(70, 920), (158, 920), (182, 1004), (46, 1004)], shade)
+    # bed
+    d.rect((220, 930, 262, 1310), (78, 44, 88), r=18)
+    d.rect((250, 1210, 720, 1300), (62, 36, 74), r=8)
+    d.rect((250, 1120, 720, 1220), (120, 114, 168), r=14)
+    d.ell((262, 1070, 400, 1134), (156, 156, 200))
+    d.rect((470, 1092, 720, 1222), (68, 54, 136), r=40)
+    if pose == "sit":
+        draw_sam(d, 500, 820, 1.0, pose="sit", look=(1, -0.2), lit=0.75 + 0.25 * lamp)
+    else:
+        draw_sam(d, 470, 860, 1.0, pose="hug", look=(1, 0.1), lit=0.7 + 0.3 * lamp)
+    out = down(img)
+    glow(out, 114, 960, 300 if lamp > 0.6 else 180, LAMP, 0.55 * lamp + 0.05)
+    return out
+
+
+def bedroom_setup(sc):
+    v = sc.visual
+    pose = v.get("pose", "sit")
+    st = {"focus": (560, 980)}
+    st["on"] = bedroom_draw(pose, 1.0, False)
+    st["dim"] = bedroom_draw(pose, 0.25, False)
+    st["shadow"] = bedroom_draw(pose, 1.0, True) if v.get("shadows") else None
+    st["t_shadow"] = sc.cue(v.get("shadows"), 1e9)
+    fl = [x for x in sc.cfg.get("fx", []) if x[0] == "flicker"]
+    st["wins"] = flicker_windows(sc.dur, fl[0][1]) if fl else []
+    return st
+
+
+def bedroom_frame(st, sc, t, f):
+    if st["shadow"] is not None and t >= st["t_shadow"]:
+        return st["shadow"].copy()
+    lv = flicker_level(t, st["wins"])
+    if lv >= 1:
+        return st["on"].copy()
+    return Image.blend(st["dim"], st["on"], lv)
+
+
+# ---------------------------------------------------------------- peephole
+PEEP_C, PEEP_R = (540, 860), 470
+
+
+def hallway(light):
+    S = 2000
+    img = Image.new("RGB", (S, S))
+    d = SD(img, 2)
+
+    def c(on, off):
+        return tuple(int(off[i] + (on[i] - off[i]) * light) for i in range(3))
+    d.poly([(0, 0), (1000, 0), (590, 390), (410, 390)], c((76, 72, 62), (12, 12, 18)))
+    d.poly([(0, 0), (410, 390), (410, 630), (0, 1000)], c((96, 86, 70), (18, 16, 24)))
+    d.poly([(1000, 0), (590, 390), (590, 630), (1000, 1000)], c((82, 74, 60), (15, 14, 20)))
+    d.poly([(0, 1000), (410, 630), (590, 630), (1000, 1000)], c((60, 42, 46), (12, 9, 14)))
+    d.poly([(290, 1000), (470, 630), (530, 630), (710, 1000)], c((118, 32, 42), (26, 8, 12)))
+    d.rect((410, 390, 590, 630), c((64, 58, 50), (10, 10, 14)))
+    d.rect((462, 468, 538, 630), c((54, 34, 28), (8, 6, 8)))
+    for xa, xb in ((90, 210), (290, 345)):
+        for side in (0, 1):
+            def top(x): return 0.951 * x
+            def bot(x): return 1000 - 0.902 * x
+            pts = []
+            for x, which in ((xa, 0), (xb, 0), (xb, 1), (xa, 1)):
+                yt, yb = top(x), bot(x)
+                y = yt + 0.30 * (yb - yt) if which == 0 else yb - 0.01 * (yb - yt)
+                pts.append((x if side == 0 else 1000 - x, y))
+            d.poly(pts, c((70, 46, 36), (12, 9, 10)))
+    d.ell((440, 150, 560, 192), c((255, 250, 214), (40, 40, 40)))
+    if light > 0:
+        d.glow(500, 190, 300, (255, 238, 190), 0.55 * light)
+        d.glow(500, 820, 260, (255, 230, 180), 0.18 * light)
+    d.rect((468, 428, 532, 456), RED, r=4)
+    d.glow(500, 442, 70, RED, 0.7)
+    return img
+
+
+def fisheye(src, D):
+    N = D * 2
+    yy, xx = np.mgrid[0:N, 0:N].astype(np.float32)
+    u = (xx + 0.5) / N * 2 - 1
+    v = (yy + 0.5) / N * 2 - 1
+    r = np.sqrt(u * u + v * v)
+    k = 0.55
+    sc_ = k + (1 - k) * r * r
+    S = src.width
+    sx = ((u * sc_ + 1) / 2 * S).clip(0, S - 1).astype(np.int32)
+    sy = ((v * sc_ + 1) / 2 * S).clip(0, S - 1).astype(np.int32)
+    out = np.asarray(src)[sy, sx].astype(np.float32)
+    out *= (1 - 0.8 * np.clip((r - 0.7) / 0.3, 0, 1) ** 1.5)[..., None]
+    out[r > 1] = 0
+    return Image.fromarray(out.astype(np.uint8)).resize((D, D), Image.LANCZOS)
+
+
+def peephole_setup(sc):
+    img, d = canvas((10, 8, 12))
+    cx, cy = PEEP_C
+    for i in range(14):
+        y = 120 + i * 130
+        d.rect((0, y, W, y + 6), (16, 11, 14))
+    d.circ(cx, cy, PEEP_R + 40, (54, 46, 58))
+    d.circ(cx, cy, PEEP_R + 22, (30, 26, 34))
+    frame = down(img)
+    D = PEEP_R * 2
+    mask = Image.new("L", (D * 2, D * 2), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, D * 2 - 1, D * 2 - 1), fill=255)
+    mask = mask.resize((D, D), Image.LANCZOS)
+    hl = Image.new("RGBA", (D, D), (0, 0, 0, 0))
+    ImageDraw.Draw(hl).arc((40, 40, D - 40, D - 40), 200, 250, fill=(255, 255, 255, 50), width=14)
+    states = {}
+    for lv in (1.0, 0.5, 0.35, 0.15):
+        im = frame.copy()
+        im.paste(fisheye(hallway(lv), D), (cx - PEEP_R, cy - PEEP_R), mask)
+        im.paste(hl, (cx - PEEP_R, cy - PEEP_R), hl)
+        states[lv] = im
+    fl = [x for x in sc.cfg.get("fx", []) if x[0] == "flicker"]
+    return {"states": states, "wins": flicker_windows(sc.dur, fl[0][1]) if fl else [], "focus": PEEP_C}
+
+
+def peephole_frame(st, sc, t, f):
+    return st["states"][flicker_level(t, st["wins"])].copy()
+
+
+# ---------------------------------------------------------------- end card
+def end_setup(sc):
+    v = sc.visual
+    big = colored_glow(render_markup(f"[{v['big']}]", 190, 960, stroke=0, shadow=False), RED, 30, 1.3)
+    small = render_markup(v["small"], 70, 600, stroke=0, shadow=False, font_fn=bold)
+    return {"big": big, "small": small, "focus": (540, 900)}
+
+
+def end_frame(st, sc, t, f):
+    img = Image.new("RGB", (W, H), (3, 2, 5))
+    a = min(1, max(0, (t - 0.2) / 1.0))
+    if a > 0:
+        sp = with_alpha(st["big"], a)
+        img.paste(sp, (int(W / 2 - sp.width / 2), int(860 - sp.height / 2)), sp)
+    a2 = min(1, max(0, (t - 1.0) / 0.8))
+    if a2 > 0:
+        sp = with_alpha(st["small"], a2)
+        img.paste(sp, (int(W / 2 - sp.width / 2), int(1010 - sp.height / 2)), sp)
     return img
 
 
 # =====================================================================
 #  PIPELINE
 # =====================================================================
-KINDS = {
-    "bedroom":  (bedroom_setup, bedroom_frame, (540, 1000), 1.00, 1.08),
-    "closeup":  (closeup_setup, closeup_frame, (540, 900), 1.00, 1.10),
-    "alert":    (alert_setup, alert_frame, (540, 1060), 1.00, 1.06),
-    "peephole": (peephole_setup, peephole_frame, PEEP_C, 1.00, 1.08),
-    "building": (building_setup, building_frame, None, 1.00, 1.07),
-    "ending":   (ending_setup, ending_frame, (540, 900), 1.00, 1.04),
+KINDS = {  # setup, frame, zoom_end
+    "exterior": (exterior_setup, exterior_frame, 1.10),
+    "chat": (chat_setup, chat_frame, 1.04),
+    "cutaway": (cutaway_setup, cutaway_frame, 1.04),
+    "rule": (rule_setup, rule_frame, 1.06),
+    "elevator": (elevator_setup, elevator_frame, 1.10),
+    "bedroom": (bedroom_setup, bedroom_frame, 1.07),
+    "peephole": (peephole_setup, peephole_frame, 1.08),
+    "end": (end_setup, end_frame, 1.03),
 }
-PREVIEW_AT = {"bedroom": 0.85, "closeup": 0.6, "alert": 0.8, "peephole": 0.4, "building": 0.85, "ending": 0.4}
 
 
-def ease(t):
-    return t * t * (3 - 2 * t)
-
-
-def kenburns(img, prog, z0, z1, focus):
-    z = z0 + (z1 - z0) * ease(prog)
+def kenburns(img, prog, z1, focus):
+    e = prog * prog * (3 - 2 * prog)
+    z = 1 + (z1 - 1) * e
     cw, ch = W / z, H / z
     fx, fy = focus
-    cx = W / 2 + (fx - W / 2) * prog
-    cy = H / 2 + (fy - H / 2) * prog
+    cx = W / 2 + (fx - W / 2) * e
+    cy = H / 2 + (fy - H / 2) * e
     cx = min(max(cx, cw / 2), W - cw / 2)
     cy = min(max(cy, ch / 2), H - ch / 2)
     return img.resize((W, H), Image.BILINEAR, box=(cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2))
@@ -814,213 +1460,252 @@ def make_vignette():
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
     u = (xx - W / 2) / (W / 2)
     v = (yy - H / 2) / (H / 2)
-    d = np.sqrt(u * u * 1.0 + v * v * 0.9)
+    d = np.sqrt(u * u + v * v * 0.9)
     a = np.clip((d - 0.55) / 0.75, 0, 1) ** 1.5 * 0.9
     return Image.fromarray((a * 255).astype(np.uint8), "L")
 
 
-VIGNETTE = None
-BLACK_IMG = None
-_HUD_CACHE = {}
+_HUD = {}
 
 
-def hud_static():
-    if "static" not in _HUD_CACHE:
-        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+def draw_hud(img, clock, secs_left, frac, blink):
+    key = clock
+    if key not in _HUD:
+        layer = Image.new("RGBA", (W, 230), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
-        d.text((56, 128), CLOCK_TEXT, font=heavy(76), fill=WHITE, anchor="ls",
-               stroke_width=4, stroke_fill=(0, 0, 0))
-        tracked(d, 56 + bold(30).getlength(APT_TEXT) / 2 + 10, 176, APT_TEXT, bold(30), (200, 200, 225), 4)
-        _HUD_CACHE["static"] = layer
-    return _HUD_CACHE["static"]
-
-
-def draw_hud(img, secs_left, frac, blink):
-    img.paste(hud_static(), (0, 0), hud_static())
+        d.text((56, 122), clock, font=heavy(72), fill=WHITE, anchor="ls", stroke_width=4, stroke_fill=BLACK)
+        tracked(d, 0, 168, APT, bold(30), (205, 205, 228), 4, anchor_left=60)
+        tw = sum(bold(26).getlength(c) for c in "SUNRISE IN") + 3 * 9
+        tracked(d, 0, 74, "SUNRISE IN", bold(26), RED, 3, anchor_left=1028 - tw)
+        _HUD[key] = layer
+    layer = _HUD[key]
+    img.paste(layer, (0, 0), layer)
     d = ImageDraw.Draw(img)
-    mm, ss = divmod(max(0, secs_left), 60)
-    txt = f"{mm:02d}:{ss:02d}"
-    f = mono(74)
-    d.text((1028, 128), txt, font=f, fill=RED, anchor="rs", stroke_width=4, stroke_fill=(30, 0, 6))
-    tw = f.getlength(txt)
+    hh, rem = divmod(max(0, secs_left), 3600)
+    mm, ss = divmod(rem, 60)
+    txt = f"{hh:02d}:{mm:02d}:{ss:02d}"
+    f = mono(58)
+    d.text((1028, 136), txt, font=f, fill=RED, anchor="rs", stroke_width=3, stroke_fill=(30, 0, 6))
     if blink:
-        d.ellipse((1028 - tw - 34, 92, 1028 - tw - 14, 112), fill=RED)
-    bx0, bx1, by = 1028 - 232, 1028, 152
-    d.rectangle((bx0, by, bx1, by + 6), fill=(90, 16, 28))
-    d.rectangle((bx0, by, bx0 + (bx1 - bx0) * frac, by + 6), fill=RED)
+        d.ellipse((1028 - f.getlength(txt) - 30, 106, 1028 - f.getlength(txt) - 14, 122), fill=RED)
+    bx0, bx1, by = 1028 - 270, 1028, 154
+    d.rectangle((bx0, by, bx1, by + 5), fill=(90, 16, 28))
+    d.rectangle((bx0, by, bx0 + (bx1 - bx0) * frac, by + 5), fill=RED)
 
 
-SHAKE = [(22, -16), (-18, 12), (9, -7)]
+SHAKE = [(26, -18), (-22, 15), (13, -10), (-6, 5)]
+FLASH = [0.42, 0.28, 0.15, 0.06]
 
 
-def shake(img, k):
-    dx, dy = SHAKE[k]
-    out = Image.new("RGB", (W, H), BLACK)
-    out.paste(img, (dx, dy))
-    return out
+def build_scenes():
+    print("Generating narration ...")
+    scenes = []
+    t = 0.0
+    for i, cfg in enumerate(STORY):
+        sc = Scene(i, cfg)
+        sc.start = t
+        t += sc.dur
+        scenes.append(sc)
+        print(f"  scene {i + 1:2d}: {sc.dur:5.2f}s  {cfg['say'][:60]}")
+    print(f"Total length: {t:.2f}s")
+    return scenes
 
 
-def build_timeline():
-    tl, starts, gf = [], [], 0
-    for i, sc in enumerate(SCENES):
-        n = int(round(sc["seconds"] * FPS))
-        starts.append(gf)
-        for f in range(n):
-            tl.append((i, f, n))
-        gf += n
-    return tl, starts
-
-
-def shake_starts(starts):
-    s = set()
-    for i, sc in enumerate(SCENES):
-        if sc["kind"] == "alert":
-            s.add(starts[i] + ALERT_T["big"])
-        if sc["kind"] == "peephole":
-            s.update(starts[i] + k for k in KNOCK_FRAMES)
-        if sc["kind"] == "ending":
-            s.add(starts[i] + 7)
-    return s
-
-
-def render(write_frame, preview_only=False):
-    global VIGNETTE, BLACK_IMG
-    VIGNETTE = make_vignette()
-    BLACK_IMG = Image.new("RGB", (W, H), BLACK)
-    tl, starts = build_timeline()
-    shakes = shake_starts(starts)
-    total = len(tl)
-    ending_idx = next((i for i, s in enumerate(SCENES) if s["kind"] == "ending"), None)
-    frozen = None
-    states, caps = {}, {}
-    os.makedirs(PREVIEW_DIR, exist_ok=True)
-    preview_frames = {starts[i] + int(int(round(s["seconds"] * FPS)) * PREVIEW_AT.get(s["kind"], 0.7)): i
-                      for i, s in enumerate(SCENES)}
-    wanted = range(total) if not preview_only else sorted(preview_frames)
-    for gf in wanted:
-        i, f, n = tl[gf]
-        sc = SCENES[i]
-        setup, framefn, focus, z0, z1 = KINDS[sc["kind"]]
-        if i not in states:
-            print(f"  scene {i + 1}: {sc['kind']}", flush=True)
-            states[i] = setup(n)
-            if sc["caption"]:
-                caps[i] = render_markup(sc["caption"], 106, 990, stroke=13)
-        st = states[i]
-        img = framefn(st, f, n)
-        img = kenburns(img, f / max(1, n - 1), z0, z1, focus or st.get("focus", (W / 2, H / 2)))
-        img = Image.composite(BLACK_IMG, img, VIGNETTE)
-        if i in caps:
-            paste_pop(img, caps[i], W / 2, CAPTION_Y, f - 3)
-        # HUD
-        if ending_idx is not None and gf >= starts[ending_idx]:
-            if frozen is None:
-                frozen = (COUNTDOWN_START - starts[ending_idx] // FPS, 1 - (starts[ending_idx] % FPS) / FPS)
-            draw_hud(img, frozen[0], frozen[1], True)
+def scene_events(sc):
+    """Resolve fx into absolute-in-scene events: (time, type, arg)."""
+    ev = []
+    for item in sc.cfg.get("fx", []):
+        typ, spec = item[0], item[1]
+        if typ == "flicker":
+            ev.append((0, "flicker", spec))
         else:
-            draw_hud(img, COUNTDOWN_START - gf // FPS, 1 - (gf % FPS) / FPS, (gf // 15) % 2 == 0)
-        for s0 in shakes:
-            if 0 <= gf - s0 < 3:
-                img = shake(img, gf - s0)
-        # fade out at the very end
-        fade_n = 30
-        if gf >= total - fade_n:
-            img = Image.blend(img, BLACK_IMG, (gf - (total - fade_n) + 1) / fade_n)
-        if gf in preview_frames:
-            p = os.path.join(PREVIEW_DIR, f"scene_{preview_frames[gf] + 1}_{sc['kind']}.png")
-            img.save(p)
-        if write_frame:
-            write_frame(img)
-        if gf % 30 == 0:
-            print(f"  frame {gf}/{total}", flush=True)
-    return starts, total
+            ev.append((sc.cue(spec), typ, None))
+    if sc.visual["kind"] == "chat":
+        for m in sc.visual.get("msgs", []):
+            if m["type"] != "typing":
+                ev.append((sc.cue(m.get("at"), 0.2), "blip", None))
+    return ev
+
+
+def render(scenes, write_frame=None, preview_only=False):
+    vignette = make_vignette()
+    black = Image.new("RGB", (W, H), BLACK)
+    total = sum(s.n for s in scenes)
+    os.makedirs(PREVIEW_DIR, exist_ok=True)
+    gf = 0
+    for sc in scenes:
+        setup, framefn, z1 = KINDS[sc.visual["kind"]]
+        st = setup(sc)
+        caps = sc.captions()
+        cap_sprites = {}
+        shakes = [(t, typ) for t, typ, _ in scene_events(sc) if typ in ("hit", "shake", "knock")]
+        prev = sc.cfg.get("preview")
+        pt = sc.cue(prev) if prev is not None else sc.dur * 0.82
+        pf = min(sc.n - 1, max(0, int(pt * FPS)))
+        frames = [pf] if preview_only else range(sc.n)
+        for f in frames:
+            t = f / FPS
+            img = framefn(st, sc, t, f)
+            img = kenburns(img, f / max(1, sc.n - 1), z1, st.get("focus", (W / 2, H / 2)))
+            img = Image.composite(black, img, vignette)
+            cur = None
+            for ci, (ct, txt) in enumerate(caps):
+                if t >= ct:
+                    cur = ci
+            if cur is not None:
+                ct, txt = caps[cur]
+                if cur not in cap_sprites:
+                    cap_sprites[cur] = render_markup(txt, 104, 980, stroke=13)
+                paste_pop(img, cap_sprites[cur], W / 2, CAPTION_Y, f - int(round(ct * FPS)))
+            if sc.cfg.get("hud", True):
+                g = gf + f
+                if sc.cfg.get("sunrise_done"):
+                    draw_hud(img, sc.cfg["clock"], 0, 0, False)
+                else:
+                    draw_hud(img, sc.cfg["clock"], SUNRISE_START - g // FPS, 1 - (g % FPS) / FPS, (g // 15) % 2 == 0)
+            for ts, typ in shakes:
+                k = f - int(round(ts * FPS))
+                if 0 <= k < 4:
+                    if typ == "hit":
+                        img = Image.blend(img, Image.new("RGB", (W, H), RED), FLASH[k])
+                    amp = 1.0 if typ == "hit" else 0.6
+                    dx, dy = SHAKE[k]
+                    out = Image.new("RGB", (W, H), BLACK)
+                    out.paste(img, (int(dx * amp), int(dy * amp)))
+                    img = out
+            g = gf + f
+            if g < 8:
+                img = Image.blend(black, img, (g + 1) / 9)
+            if g >= total - 30:
+                img = Image.blend(img, black, (g - (total - 30) + 1) / 30)
+            if f == pf:
+                img.save(os.path.join(PREVIEW_DIR, f"scene_{sc.idx + 1:02d}_{sc.visual['kind']}.png"))
+            if write_frame:
+                write_frame(img)
+        gf += sc.n
+        print(f"  rendered scene {sc.idx + 1}/{len(scenes)}", flush=True)
+    return total
 
 
 # ---------------------------------------------------------------- audio
-def synth_audio(path, starts, total):
-    sr = 44100
-    dur = total / FPS
-    N = int(sr * dur)
-    t = np.arange(N) / sr
+SR = 44100
+
+
+def synth_audio(scenes, path):
+    total = sum(s.dur for s in scenes)
+    N = int(SR * total) + SR
+    t = np.arange(N) / SR
     rng = np.random.default_rng(3)
-    out = np.zeros(N)
+    out = np.zeros(N, np.float32)
+    sfx = np.zeros(N, np.float32)
 
     def lowpass(x, k):
         c = np.cumsum(np.insert(x, 0, 0))
         y = (c[k:] - c[:-k]) / k
         return np.concatenate([y, np.zeros(len(x) - len(y))])
 
-    # ambient drone
-    lfo = 0.6 + 0.4 * np.sin(2 * np.pi * 0.17 * t)
-    drone = (np.sin(2 * np.pi * 49 * t) + 0.6 * np.sin(2 * np.pi * 73.5 * t + 1)
-             + 0.3 * np.sin(2 * np.pi * 98.4 * t) + 0.15 * np.sin(2 * np.pi * 146.8 * t * (1 + 0.002 * np.sin(t))))
-    noise = lowpass(rng.standard_normal(N), 60) * 3
-    out += 0.16 * drone * lfo + 0.10 * noise
-    env = np.minimum(1, t / 1.0) * np.minimum(1, (dur - t) / 1.2)
-    out *= env
+    # ---- drone
+    lfo = 0.6 + 0.4 * np.sin(2 * np.pi * 0.11 * t)
+    drone = (np.sin(2 * np.pi * 43.65 * t) + 0.6 * np.sin(2 * np.pi * 65.4 * t + 1)
+             + 0.3 * np.sin(2 * np.pi * 87.3 * t) + 0.18 * np.sin(2 * np.pi * 130.8 * t * (1 + 0.002 * np.sin(t * 0.5))))
+    noise = lowpass(rng.standard_normal(N).astype(np.float32), 80) * 3.5
+    dr = (0.5 * drone * lfo + 0.35 * noise)
+    end_sc = scenes[-1]
+    fade_end = np.clip((end_sc.start + end_sc.dur - t) / max(0.5, end_sc.dur), 0, 1)
+    dr *= np.minimum(1, t / 2.0) * np.where(t >= end_sc.start, fade_end, 1)
+    out += 0.11 * dr / max(1e-6, np.abs(dr).max())
 
-    def add(sig, at):
-        i = int(at * sr)
+    def add(sig, at, gain=1.0):
+        i = int(at * SR)
         j = min(N, i + len(sig))
-        if i < N:
-            out[i:j] += sig[: j - i]
+        if 0 <= i < N:
+            sfx[i:j] += gain * sig[: j - i]
 
     def tt(d):
-        return np.arange(int(d * sr)) / sr
+        return np.arange(int(d * SR)) / SR
 
-    k = {s["kind"]: starts[i] / FPS for i, s in enumerate(SCENES)}
-    if "bedroom" in k:                                   # phone vibration buzz
-        for b in range(3):
-            x = tt(0.32)
-            sig = np.sign(np.sin(2 * np.pi * 165 * x)) * 0.5 + np.sin(2 * np.pi * 330 * x) * 0.3
-            sig *= np.minimum(1, x / 0.02) * np.minimum(1, (0.32 - x) / 0.03)
-            add(0.07 * sig, k["bedroom"] + 0.15 + b * 0.7)
-    if "alert" in k:                                     # emergency alert beep (two-tone)
-        for b in range(3):
-            x = tt(0.34)
-            sig = np.sin(2 * np.pi * 853 * x) + np.sin(2 * np.pi * 960 * x)
-            sig *= np.minimum(1, x / 0.01) * np.minimum(1, (0.34 - x) / 0.02)
-            add(0.09 * sig, k["alert"] + 0.05 + b * 0.45)
-        x = tt(1.4)                                      # low boom on the big text
-        boom = np.sin(2 * np.pi * (55 - 20 * x) * x) * np.exp(-x * 3)
-        add(0.55 * boom, k["alert"] + ALERT_T["big"] / FPS)
-    if "peephole" in k:                                  # three soft knocks
-        for kf in KNOCK_FRAMES:
-            x = tt(0.35)
-            thump = (np.sin(2 * np.pi * 85 * x) + 0.5 * np.sin(2 * np.pi * 170 * x)) * np.exp(-x * 22)
-            click = lowpass(rng.standard_normal(len(x)), 8) * np.exp(-x * 90)
-            add(0.5 * thump + 0.35 * click, k["peephole"] + kf / FPS)
-    if "ending" in k:
-        x = tt(2.0)
-        boom = np.sin(2 * np.pi * (48 - 14 * x) * x) * np.exp(-x * 1.8)
-        add(0.5 * boom, k["ending"] + 7 / FPS)
-    out = out / max(1e-6, np.abs(out).max()) * 0.85
-    pcm = (out * 32767).astype(np.int16)
+    def buzz():
+        x = tt(0.45)
+        s = np.sign(np.sin(2 * np.pi * 160 * x)) * 0.5 + np.sin(2 * np.pi * 320 * x) * 0.3
+        gate = (np.sin(2 * np.pi * 6 * x) > -0.2).astype(float)
+        return s * gate * np.minimum(1, x / 0.02) * np.minimum(1, (0.45 - x) / 0.04)
+
+    def knock():
+        x = tt(0.4)
+        th = (np.sin(2 * np.pi * 82 * x) + 0.5 * np.sin(2 * np.pi * 165 * x)) * np.exp(-x * 20)
+        cl = lowpass(rng.standard_normal(len(x)), 6) * np.exp(-x * 80)
+        return th + 0.6 * cl
+
+    def ding():
+        x = tt(2.2)
+        s = (np.sin(2 * np.pi * 1318.5 * x) + 0.45 * np.sin(2 * np.pi * 2637 * x) * np.exp(-x * 3)
+             + 0.25 * np.sin(2 * np.pi * 3955 * x) * np.exp(-x * 6))
+        return s * np.exp(-x * 2.2) * np.minimum(1, x / 0.004)
+
+    def boom():
+        x = tt(2.4)
+        s = np.sin(2 * np.pi * (52 - 18 * x) * x) * np.exp(-x * 1.8)
+        s += 0.5 * lowpass(rng.standard_normal(len(x)), 40) * 4 * np.exp(-x * 3)
+        hit = lowpass(rng.standard_normal(len(x)), 3) * np.exp(-x * 40)
+        return s + 0.5 * hit
+
+    def blip():
+        x = tt(0.16)
+        return (np.sin(2 * np.pi * 880 * x) * (x < 0.07) + np.sin(2 * np.pi * 1320 * x) * (x >= 0.07)) * np.exp(-x * 18)
+
+    def flick(length, lvl):
+        x = tt(length)
+        hum = np.sign(np.sin(2 * np.pi * 120 * x)) * 0.4 + np.sin(2 * np.pi * 240 * x) * 0.3
+        crack = rng.standard_normal(len(x)) * 0.5
+        return (hum + crack) * (1.2 - lvl) * np.minimum(1, x / 0.005)
+
+    for sc in scenes:
+        for ts, typ, arg in scene_events(sc):
+            at = sc.start + ts
+            if typ == "buzz":
+                add(buzz(), at, 0.10)
+            elif typ == "knock":
+                add(knock(), at, 0.75)
+            elif typ == "ding":
+                add(ding(), at, 0.16)
+            elif typ in ("boom", "hit"):
+                add(boom(), at, 0.55)
+            elif typ == "blip":
+                add(blip(), at, 0.06)
+            elif typ == "flicker":
+                for a, b, lv in flicker_windows(sc.dur, arg):
+                    add(flick(b - a, lv), sc.start + a, 0.05)
+        v = sc.voice
+        i = int(sc.start * SR)
+        out[i:i + len(v)] += v * 0.95
+    out += sfx
+    out = np.tanh(out * 1.1) / np.tanh(1.1)
+    out = out / max(1e-6, np.abs(out).max()) * 0.95
+    pcm = (out[: int(SR * total)] * 32767).astype(np.int16)
     with wave.open(path, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
-        w.setframerate(sr)
+        w.setframerate(SR)
         w.writeframes(pcm.tobytes())
 
 
 # ---------------------------------------------------------------- main
 def main():
+    scenes = build_scenes()
     if "--previews" in sys.argv:
-        render(None, preview_only=True)
+        render(scenes, preview_only=True)
         print(f"Previews saved in {PREVIEW_DIR}/")
         return
-    tl, starts = build_timeline()
     tmp = tempfile.mkdtemp()
-    wav = os.path.join(tmp, "audio.wav")
+    wav = os.path.join(tmp, "mix.wav")
+    synth_audio(scenes, wav)
     cmd = [FFMPEG, "-y", "-loglevel", "error",
-           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-"]
-    if AUDIO:
-        synth_audio(wav, starts, len(tl))
-        cmd += ["-i", wav, "-c:a", "aac", "-b:a", "160k"]
-    cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", "-shortest", OUTPUT]
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+           "-i", wav, "-c:a", "aac", "-b:a", "192k",
+           "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+           "-movflags", "+faststart", "-shortest", OUTPUT]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    render(lambda im: p.stdin.write(im.tobytes()))
+    render(scenes, lambda im: p.stdin.write(im.tobytes()))
     p.stdin.close()
     if p.wait() != 0:
         sys.exit("ffmpeg failed")
