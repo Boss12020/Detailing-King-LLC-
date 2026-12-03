@@ -2,3 +2,4 @@
 __pycache__/
 shadow_town/frames/
 shadow_town/.cache/
+shadow_town/render.log
