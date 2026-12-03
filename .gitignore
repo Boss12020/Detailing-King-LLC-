@@ -1,2 +1,4 @@
 .tts_cache/
 __pycache__/
+shadow_town/frames/
+shadow_town/.cache/
