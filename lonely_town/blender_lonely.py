@@ -2497,6 +2497,7 @@ def main():
             sc.frame_start, sc.frame_end = 1, n
             sc.render.filepath = os.path.join(out, "f_")
             sc.render.use_overwrite = False
+            sc.render.use_placeholder = "--placeholder" in sys.argv   # lets two processes share one block
             bpy.ops.render.render(animation=True)
         print(f"SCENE_DONE {s['id']}", flush=True)
 
