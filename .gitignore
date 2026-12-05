@@ -11,3 +11,4 @@ lonely_town/frames/
 lonely_town/.cache/
 lonely_town/test_frames/
 lonely_town/*.log
+lonely_town/render_start.txt
