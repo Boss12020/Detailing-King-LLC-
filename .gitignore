@@ -7,3 +7,7 @@ shadow_town/render*.log
 ns_render.log
 ns2_render.log
 ns3_render.log
+lonely_town/frames/
+lonely_town/.cache/
+lonely_town/test_frames/
+lonely_town/*.log
