@@ -10,9 +10,15 @@ edge-tts reads the narration (falls back to the system voice offline),
 ffmpeg encodes and muxes.
 
 To make Part 4: copy this file, edit OUTPUT / PREVIEW_DIR and the STORY list, then rerun.
+  - Point the first (recap) scene at night_shift_part3.mp4 and the time of its last scary frame.
+  - Mark each line's tone ("calm" / "tense" / "scare"), [whisper], and reveal=0.2-0.5 before big reveals.
+  - Draw new characters with d.part("hairback"/"body"/"arms"/"head") markers and paste them through a Rig
+    (breathing, blinks, head tilt, hair/clothes sway, shaking hands when scared=True), like calling_setup.
+  - Put ("heartbeat", start, end) on the final reveal, ending on its "hit".
 """
 import asyncio
 import hashlib
+import io
 import json
 import math
 import os
@@ -48,6 +54,14 @@ RICK_FX = ("vibrato=f=5.5:d=0.07,highpass=f=330,lowpass=f=3300,"      # pitch wo
            "aecho=0.85:0.6:70|140:0.16|0.08,volume=1.6")               # + faint echo
 PAUSE_AFTER_LINE = 0.4                      # silence after each narration line
 
+# Delivery per line (narrator): tone="calm" (default) | "tense" | "scare".  [whisper] anywhere in "say" = whisper.
+TONES = {"calm": ("-5%", "+0Hz"), "tense": ("-15%", "-3Hz"), "scare": ("-20%", "-5Hz")}
+TENSE_PAUSE = 0.3                           # tense lines: silence before the last word
+BREATH = 0.42                               # scare lines: a short breath in before the line (+ small gap)
+WHISPER_GAIN = 0.5                          # whisper lines: quieter, with breathy noise
+MUSIC_LEVEL = 0.06                          # quiet pulsing tension bed under everything (0 = off)
+MUSIC_BPM = 84
+
 # Narration notes:
 #   <1.0>  inside "say" = 1 second pause in the voice.
 #   who="man" = line spoken with VOICE2 (echo added with echo=True).
@@ -61,49 +75,61 @@ PAUSE_AFTER_LINE = 0.4                      # silence after each narration line
 #       flicker (seed: fluorescent flicker, picture + sound).
 #   hum = fluorescent buzz level for the scene (default 1.0 inside, set lower outside).
 #   hud=False hides the clock + countdown.  zoom = how far the slow zoom goes (default per scene kind).
+#   tone   = "calm" | "tense" | "scare" (see TONES).  [whisper] in "say" whispers the line.
+#   reveal = seconds of silence (0.2-0.5) right before a big reveal line.
+#   fx ("heartbeat", start, end) = heartbeat that speeds up from start to end (start may be negative:
+#       it then begins in the previous scene).
+#   RECAP: the first scene is a 1 s glitchy flash of the previous part's last scary frame
+#       (visual kind="recap", video=previous part's mp4, at=time of that frame in seconds).
 
 MAN = "man"
 
 RICK = "rick"
 
 STORY = [
+    # RECAP: 1 s flash of Part 2's cliffhanger (the wet freezer key) with a boom
+    dict(clock="", hud=False, hum=0.0, say="", seconds=1.0,
+         visual=dict(kind="recap", video="night_shift_part2.mp4", at=63.2), fx=[("boom", 0.0), ("glitch", 0)]),
+
     dict(clock="3:17 AM", hum=0.0, say="You all picked B. <0.3> Call Rick.", hl={"RICK.": "y"}, extra=0.6,
          visual=dict(kind="bigtext", text="[YOU ALL PICKED B.]", at=0.05), fx=[("hit", 0.05)]),
 
     dict(clock="3:17 AM", say="So I called him.", hl={"CALLED": "y"}, extra=1.8,
          visual=dict(kind="calling"), fx=[("ringback", "him", None)]),
 
-    dict(clock="3:17 AM", say="It rang. And somewhere in the store... I heard his phone ringing.",
+    dict(clock="3:17 AM", say="It rang. And somewhere in the store... I heard his phone ringing.", tone="tense",
          hl={"RANG.": "y", "RINGING.": "r"}, extra=1.2,
          visual=dict(kind="emptystore"),
          fx=[("ringback", 0, None), ("ringtone", "somewhere", None), ("shake", "heard")]),
 
-    dict(clock="3:18 AM", say="It was coming from the freezer.", hl={"FREEZER.": "r"}, extra=1.8, zoom=1.38,
+    dict(clock="3:18 AM", say="It was coming from the freezer.", tone="scare", reveal=0.35,
+         hl={"FREEZER.": "r"}, extra=1.8, zoom=1.38,
          visual=dict(kind="frosthall"), fx=[("ringback", 0, None), ("ringtone", 0, None), ("softboom", "freezer")]),
 
-    dict(clock="3:18 AM", say="Then he answered.", hl={"ANSWERED.": "r"}, extra=1.2,
+    dict(clock="3:18 AM", say="Then he answered.", tone="tense", hl={"ANSWERED.": "r"}, extra=1.2,
          visual=dict(kind="callscreen", answer="answered"),
          fx=[("ringback", 0, "answered"), ("ringtone", 0, "answered"), ("click", "answered")]),
 
-    dict(clock="3:18 AM", who=RICK, say="Maya. <0.4> Why didn't you go check?", hl={"MAYA.": "y", "CHECK?": "r"},
+    dict(clock="3:18 AM", who=RICK, tone="tense", say="Maya. <0.4> Why didn't you go check?", hl={"MAYA.": "y", "CHECK?": "r"},
          extra=0.8, visual=dict(kind="faceclose")),
 
     dict(clock="3:18 AM", say="His voice was coming from my phone... and through the freezer door. At the same time.",
+         tone="scare",
          hl={"PHONE...": "y", "DOOR.": "r", "SAME": "r"}, extra=0.8,
          visual=dict(kind="frostdoor", thud=0.15), fx=[("thud", 0.15), ("shake", 0.15), ("crack", 0.2)]),
 
-    dict(clock="3:19 AM", who=RICK, say="Bring the key. <0.3> I'm right here.", hl={"KEY.": "y", "HERE.": "r"},
+    dict(clock="3:19 AM", who=RICK, say="[whisper] Bring the key. <0.3> I'm right here.", hl={"KEY.": "y", "HERE.": "r"},
          extra=0.8, visual=dict(kind="callscreen", timer0=9)),
 
     dict(clock="3:19 AM",
-         say="Then I looked at the parking lot camera. Rick's car was still there. He never left.",
+         say="Then I looked at the parking lot camera. Rick's car was still there. He never left.", tone="tense",
          hl={"CAMERA.": "y", "STILL": "r", "NEVER": "r"}, extra=0.8, zoom=1.12,
          visual=dict(kind="lotcam"), fx=[("hit", "still")]),
 
     dict(clock="3:20 AM", say="Then I got a text from a number I didn't know.", hl={"TEXT": "y", "KNOW.": "r"},
          extra=0.8, visual=dict(kind="lockscreen", at="text"), fx=[("buzz", "text")]),
 
-    dict(clock="3:20 AM", say="That's not Rick. <0.3> Rick never left tonight. <0.3> Don't let it out.",
+    dict(clock="3:20 AM", say="[whisper] That's not Rick. <0.3> Rick never left tonight. <0.3> Don't let it out.",
          hl={"NOT": "r", "NEVER": "y", "OUT.": "r"}, extra=1.4,
          visual=dict(kind="phone", name="Unknown Number", letter="?",
                      msgs=[dict(text="that's not rick.", at="that's"),
@@ -113,10 +139,12 @@ STORY = [
          fx=[("blip", "that's"), ("blip", "rick#2"), ("blip", "don't"), ("flash", "don't"), ("blip", "out+0.35")]),
 
     dict(clock="3:21 AM", say="The frost on the window cleared. And Rick's face was pressed against the glass.",
-         hl={"CLEARED.": "y", "FACE": "r"}, extra=1.2,
-         visual=dict(kind="glass", clear="cleared"), fx=[("crack", "cleared"), ("hit", "face")]),
+         tone="scare", reveal=0.4, hl={"CLEARED.": "y", "FACE": "r"}, extra=1.2,
+         visual=dict(kind="glass", clear="cleared"),
+         fx=[("crack", "cleared"), ("heartbeat", -2.5, "face"), ("hit", "face")]),
 
-    dict(clock="3:21 AM", hum=0.0, say="He was mouthing two words. <0.5> Help me.", hl={"HELP": "r"}, extra=1.4,
+    dict(clock="3:21 AM", hum=0.0, say="He was mouthing two words. <0.5> Help me.", tone="tense",
+         hl={"HELP": "r"}, extra=1.4,
          visual=dict(kind="mouthing")),
 
     dict(clock="", hud=False, hum=0.0, drone=0.8,
@@ -127,9 +155,9 @@ STORY = [
                      cta="COMMENT A OR B", cta_emoji="\U0001F447", a_at="a", b_at="b", cta_at="comment"),
          preview="end+1.0"),
 
-    # FINAL PART / COMING SOON in neon: hold 4 s after the voice, text + drone fade out together
+    # FINAL PART / COMING SOON in neon: hold 3 s after the voice, text + drone fade out together
     dict(clock="", hud=False, captions=False, hum=0.0, drone=0.8, say="The final part... coming soon.",
-         extra=4.0 - PAUSE_AFTER_LINE, fade_out=1.5,
+         extra=3.0 - PAUSE_AFTER_LINE, fade_out=1.5,
          visual=dict(kind="neon", lines=["FINAL PART", "COMING SOON"], at=0.05), fx=[("hit", 0.05)],
          preview="end+1.5"),
 ]
@@ -173,7 +201,7 @@ def ensure_deps():
 FFMPEG = ensure_deps()
 
 import numpy as np  # noqa: E402
-from PIL import Image, ImageDraw, ImageFilter, ImageFont  # noqa: E402
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont  # noqa: E402
 
 # ---------------------------------------------------------------- palette
 WHITE = (255, 255, 255)
@@ -256,33 +284,52 @@ def glow(img, cx, cy, r, color, strength=0.6):
 class SD:
     """Draw in 1080x1920 coordinates onto a supersampled canvas."""
 
-    def __init__(self, img, s=SS):
+    def __init__(self, img, s=SS, parts=None):
         self.img, self.s = img, s
         self.d = ImageDraw.Draw(img, "RGBA")
+        self.parts, self.cur = parts, None     # parts={...}: only draw the body parts named (see Rig)
+
+    def part(self, name):
+        self.cur = name
+
+    def on(self):
+        return self.parts is None or self.cur in self.parts
 
     def B(self, b): return [v * self.s for v in b]
     def P(self, pts): return [(x * self.s, y * self.s) for x, y in pts]
 
     def rect(self, b, fill, r=0, outline=None, width=0):
+        if not self.on():
+            return
         if r:
             self.d.rounded_rectangle(self.B(b), radius=r * self.s, fill=fill, outline=outline, width=int(width * self.s))
         else:
             self.d.rectangle(self.B(b), fill=fill, outline=outline, width=int(width * self.s))
 
-    def ell(self, b, fill): self.d.ellipse(self.B(b), fill=fill)
+    def ell(self, b, fill):
+        if self.on():
+            self.d.ellipse(self.B(b), fill=fill)
+
     def circ(self, cx, cy, r, fill): self.ell((cx - r, cy - r, cx + r, cy + r), fill)
-    def poly(self, pts, fill): self.d.polygon(self.P(pts), fill=fill)
+    def poly(self, pts, fill):
+        if self.on():
+            self.d.polygon(self.P(pts), fill=fill)
 
     def line(self, pts, fill, w):
-        self.d.line(self.P(pts), fill=fill, width=max(1, int(w * self.s)), joint="curve")
+        if self.on():
+            self.d.line(self.P(pts), fill=fill, width=max(1, int(w * self.s)), joint="curve")
 
     def arc(self, b, a0, a1, fill, w):
-        self.d.arc(self.B(b), a0, a1, fill=fill, width=max(1, int(w * self.s)))
+        if self.on():
+            self.d.arc(self.B(b), a0, a1, fill=fill, width=max(1, int(w * self.s)))
 
     def text(self, xy, txt, f, fill, anchor="mm"):
-        self.d.text((xy[0] * self.s, xy[1] * self.s), txt, font=font(f[0], f[1] * self.s), fill=fill, anchor=anchor)
+        if self.on():
+            self.d.text((xy[0] * self.s, xy[1] * self.s), txt, font=font(f[0], f[1] * self.s), fill=fill, anchor=anchor)
 
     def grad(self, b, top, bottom, shape="rect", r=0):
+        if not self.on():
+            return
         x0, y0, x1, y1 = [int(round(v * self.s)) for v in b]
         w, h = x1 - x0, y1 - y0
         g = grad_img(w, h, top, bottom)
@@ -297,7 +344,8 @@ class SD:
         self.img.paste(g, (x0, y0), m)
 
     def glow(self, cx, cy, r, color, strength=0.6):
-        glow(self.img, cx * self.s, cy * self.s, r * self.s, color, strength)
+        if self.on():
+            glow(self.img, cx * self.s, cy * self.s, r * self.s, color, strength)
 
 
 def canvas(color=(0, 0, 0), h=H):
@@ -506,10 +554,11 @@ def tts_system(text, out):
     return None
 
 
-def tts_piece(text, who=None):
+def tts_piece(text, who=None, rate=None, pitch=None):
     """Returns (audio np.float32 @44.1k, [(start, end, token)]) for one piece of narration."""
     os.makedirs(CACHE, exist_ok=True)
-    voice, rate, pitch = {MAN: (VOICE2, RATE2, PITCH2), "rick": (VOICE3, RATE3, PITCH3)}.get(who, (VOICE, RATE, PITCH))
+    voice, rate0, pitch0 = {MAN: (VOICE2, RATE2, PITCH2), "rick": (VOICE3, RATE3, PITCH3)}.get(who, (VOICE, RATE, PITCH))
+    rate, pitch = rate or rate0, pitch or pitch0
     tag = f"{voice}|{rate}|{pitch}|{text}"
     key = hashlib.md5(tag.encode()).hexdigest()[:16]
     mp3, js = os.path.join(CACHE, key + ".mp3"), os.path.join(CACHE, key + ".json")
@@ -598,6 +647,48 @@ def align_words(text, marks, dur):
     return [(a, b, tok) for (a, b), tok in zip(times, toks)]
 
 
+def _lp(x, k):
+    c = np.cumsum(np.insert(x.astype(np.float64), 0, 0))
+    y = (c[k:] - c[:-k]) / k
+    return np.concatenate([y, np.zeros(len(x) - len(y))]).astype(np.float32)
+
+
+def breath_sound(seed=0):
+    """A short, slightly shaky breath in."""
+    rng = np.random.default_rng(seed)
+    n = int(BREATH * 44100)
+    x = np.arange(n) / 44100
+    w = rng.standard_normal(n).astype(np.float32)
+    air = _lp(w, 3) - _lp(w, 22)
+    env = (x / BREATH) ** 1.5 * np.minimum(1, (BREATH - x) / 0.05) * (0.85 + 0.15 * np.sin(2 * np.pi * 9 * x))
+    return (air * env * 0.22).astype(np.float32)
+
+
+def whisperize(v, seed=1):
+    """Quieter, thinner voice with breathy noise riding its loudness."""
+    rng = np.random.default_rng(seed)
+    thin = v - 0.6 * _lp(v, 40)
+    env = _lp(np.abs(v), 600)
+    n = rng.standard_normal(len(v)).astype(np.float32)
+    hiss = _lp(n - _lp(n, 5), 2) * env
+    rv, rh = np.sqrt(np.mean(thin ** 2)) + 1e-9, np.sqrt(np.mean(hiss ** 2)) + 1e-9
+    return (WHISPER_GAIN * (thin + hiss * (0.45 * rv / rh))).astype(np.float32)
+
+
+def insert_silence(voice, units, at, dur):
+    """Insert dur seconds of silence at the quietest point near `at` (between words)."""
+    sr, win = 44100, 441
+    lo, hi = max(0, int((at - 0.09) * sr)), min(len(voice) - win, int((at + 0.03) * sr))
+    i = int(at * sr)
+    if hi > lo:
+        e = [float(np.mean(voice[k:k + win] ** 2)) for k in range(lo, hi, win // 2)]
+        i = lo + int(np.argmin(e)) * (win // 2) + win // 2
+    cut = i / sr
+    voice = np.concatenate([voice[:i], np.zeros(int(dur * sr), np.float32), voice[i:]])
+    units = [(a + dur if a >= cut - 0.02 else a, b + dur if b > cut else b, w) for a, b, w in units]
+    return voice, units
+
+
 # =====================================================================
 #  SCENE TIMING
 # =====================================================================
@@ -605,7 +696,12 @@ class Scene:
     def __init__(self, idx, cfg):
         self.idx, self.cfg = idx, cfg
         self.visual = cfg["visual"]
-        pieces = re.split(r"<(\d+(?:\.\d+)?)>", cfg["say"])
+        say = cfg["say"]
+        whisper = "[whisper]" in say
+        say = say.replace("[whisper]", "").strip()
+        tone = cfg.get("tone", "calm")
+        rate, pitch = (None, None) if cfg.get("who") else TONES.get(tone, TONES["calm"])
+        pieces = re.split(r"<(\d+(?:\.\d+)?)>", say)
         audio, units, t = [], [], 0.0
         for k, piece in enumerate(pieces):
             if k % 2 == 1:
@@ -616,11 +712,25 @@ class Scene:
             piece = piece.strip()
             if not piece:
                 continue
-            a, u = tts_piece(piece, cfg.get("who"))
+            a, u = tts_piece(piece, cfg.get("who"), rate, pitch)
             audio.append(a)
             units += [(s + t, e + t, w) for s, e, w in u]
             t += len(a) / 44100
-        self.voice = np.concatenate(audio) if audio else np.zeros(1, np.float32)
+        voice = np.concatenate(audio) if audio else np.zeros(1, np.float32)
+        if units and tone == "tense":                       # hold... the last word
+            voice, units = insert_silence(voice, units, units[-1][0], TENSE_PAUSE)
+        if units and whisper:
+            voice = whisperize(voice, idx)
+        pre = []
+        if units and tone == "scare":                       # a short breath in first
+            pre += [breath_sound(idx), np.zeros(int(0.12 * 44100), np.float32)]
+        if units and cfg.get("reveal"):                     # a beat of silence before a big reveal
+            pre.append(np.zeros(int(cfg["reveal"] * 44100), np.float32))
+        if pre:
+            sh = sum(len(x) for x in pre) / 44100
+            voice = np.concatenate(pre + [voice])
+            units = [(a + sh, b + sh, w) for a, b, w in units]
+        self.voice = voice
         self.units = units
         self.voice_end = len(self.voice) / 44100
         if cfg["say"].strip():
@@ -874,10 +984,10 @@ def hand_font(size):
     return italic(size)
 
 
-def layer(draw_fn, h=H, w=W):
+def layer(draw_fn, h=H, w=W, parts=None):
     """Draw with SD on a transparent supersampled canvas, return a downsampled RGBA layer."""
     im = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
-    draw_fn(SD(im))
+    draw_fn(SD(im, parts=parts))
     return im.resize((w, h), Image.LANCZOS)
 
 
@@ -902,6 +1012,7 @@ def draw_maya(d, cx, cy, s=1.0, eyes="normal", look=(0, 0), mouth="flat", arms="
 
     def R(x0, y0, x1, y1):
         return (cx + x0 * S, cy + y0 * S, cx + x1 * S, cy + y1 * S)
+    d.part("hairback")
     # hair puff (behind head)
     for x, y, r in ((0, -150, 98), (-74, -118, 62), (74, -118, 62), (-44, -206, 58), (44, -206, 58), (0, -222, 62),
                     (-96, -60, 34), (96, -60, 34)):
@@ -913,6 +1024,7 @@ def draw_maya(d, cx, cy, s=1.0, eyes="normal", look=(0, 0), mouth="flat", arms="
             d.arc(R(x - 16, y - 16, x + 16, y + 16), rng.randint(180, 260), rng.randint(300, 380), M_HAIR_L, 4 * S)
     d.rect(R(-62, -116, 62, -96), POLO_D, r=10 * S)                  # hair tie
     # body
+    d.part("body")
     d.rect(R(-34, 60, 34, 126), M_SKIN_D)
     d.rect(R(-152, 100, 152, 560), POLO, r=84 * S)
     d.poly([P(-60, 96), P(0, 140), P(-12, 168), P(-80, 128)], POLO_D)  # collar
@@ -921,6 +1033,7 @@ def draw_maya(d, cx, cy, s=1.0, eyes="normal", look=(0, 0), mouth="flat", arms="
     for by in (170, 210):
         d.circ(*P(0, by), 5 * S, (240, 236, 230))
     # arms
+    d.part("arms")
     if arms == "counter":
         for sx in (-1, 1):
             d.line([P(sx * 128, 160), P(sx * 160, 330)], M_SKIN, 50 * S)
@@ -944,6 +1057,7 @@ def draw_maya(d, cx, cy, s=1.0, eyes="normal", look=(0, 0), mouth="flat", arms="
         d.ell(R(-104, 196, -36, 262), M_SKIN)                         # hand flat on her chest
         for k in range(4):
             d.rect(R(-102 + k * 15, 180, -90 + k * 15, 230), M_SKIN, r=6 * S)
+    d.part("body")
     if arms != "counter":
         d.rect(R(14, 172, 112, 210), YELLOW, r=9 * S)                # GAS & GO logo
         d.text(P(63, 191), STORE, ("heavy", 14 * S), POLO_D)
@@ -951,6 +1065,7 @@ def draw_maya(d, cx, cy, s=1.0, eyes="normal", look=(0, 0), mouth="flat", arms="
         d.rect(R(10, 172, 100, 208), YELLOW, r=9 * S)
         d.text(P(55, 190), STORE, ("heavy", 13 * S), POLO_D)
     # head
+    d.part("head")
     for sx in (-1, 1):
         d.circ(*P(sx * 92, 14), 21 * S, M_SKIN_D)
     d.circ(*P(0, 0), 96 * S, M_SKIN)
@@ -1228,6 +1343,128 @@ def store_scene(maya=None, front=True, register=True, extra_back=None, extra_fro
     if extra_front:
         img.paste(extra_front, (0, 0), extra_front)
     return fluoro_grade(img)
+
+
+# ---------------------------------------------------------------- idle motion (every character, every scene)
+def _M(a=1.0, b=0.0, c=0.0, d=0.0, e=1.0, f=0.0):
+    return np.array([[a, b, c], [d, e, f], [0, 0, 1]], float)
+
+
+def m_move(dx, dy):
+    return _M(c=dx, f=dy)
+
+
+def m_scale(sx, sy, px, py):
+    return m_move(px, py) @ _M(a=sx, e=sy) @ m_move(-px, -py)
+
+
+def m_rot(deg, px, py):
+    r = math.radians(deg)
+    c, s_ = math.cos(r), math.sin(r)
+    return m_move(px, py) @ _M(a=c, b=-s_, d=s_, e=c) @ m_move(-px, -py)
+
+
+def m_shear(k, py):
+    return m_move(0, py) @ _M(b=k) @ m_move(0, -py)
+
+
+def paste_affine(dst, spr, off, M):
+    """Paste a premultiplied (RGBa) sprite whose top-left sits at off, transformed by M (full-frame coords)."""
+    ox, oy = off
+    w, h = spr.size
+    pts = M @ np.array([[ox, ox + w, ox, ox + w], [oy, oy, oy + h, oy + h], [1, 1, 1, 1]], float)
+    x0, y0 = int(math.floor(pts[0].min())) - 1, int(math.floor(pts[1].min())) - 1
+    x1, y1 = int(math.ceil(pts[0].max())) + 1, int(math.ceil(pts[1].max())) + 1
+    inv = np.linalg.inv(M)
+    a, b, c = inv[0]
+    d, e, f = inv[1]
+    out = spr.transform((x1 - x0, y1 - y0), Image.AFFINE,
+                        (a, b, a * x0 + b * y0 + c - ox, d, e, d * x0 + e * y0 + f - oy), Image.BICUBIC)
+    out = out.convert("RGBA")
+    dst.paste(out, (x0, y0), out)
+
+
+def grade_rgba(im):
+    """fluoro_grade for a transparent layer (keeps alpha)."""
+    g = fluoro_grade(im.convert("RGB"))
+    g.putalpha(im.getchannel("A"))
+    return g
+
+
+def tremble(t, seed, amp):
+    """Small random shake offset that changes every frame (shaking hands)."""
+    r = random.Random(seed * 7919 + int(round(t * FPS)) * 31)
+    return r.uniform(-amp, amp), r.uniform(-amp, amp)
+
+
+class Rig:
+    """Idle motion for one character: slow breathing (body scales ~1.2-1.8%), a blink every 2-4 s,
+    slight head tilts, hair + clothes sway, shaking hands (and a faint head tremble) when scared.
+
+    draw(d, closed=False, **state) draws the character with d.part(...) markers:
+      "hairback" (hair behind the head), "body", "arms", "head", "phonearm" (hand/phone held to the head).
+    neck = pivot for the head, base = bottom of the body (breathing anchor), in frame coordinates.
+    Any **state passed to paste() (e.g. mouth=0.5) only changes the head."""
+
+    ORDER = ("hairback", "body", "arms", "head", "phonearm")
+
+    def __init__(self, draw, neck, base, s=1.0, seed=1, scared=False, order=None, grade=False,
+                 breath=0.012, tilt=1.5, blink=True):
+        self.draw, self.neck, self.base, self.s = draw, neck, base, s
+        self.seed, self.scared, self.order, self.grade = seed, scared, order or self.ORDER, grade
+        self.breath, self.tilt = breath, tilt
+        self.cache = {}
+        rng = random.Random(seed)
+        self.ph = rng.uniform(0, 2 * math.pi)
+        self.blinks, t = [], (rng.uniform(0.5, 1.8) if blink else 1e9)
+        while t < 300:
+            self.blinks.append(t)
+            t += rng.uniform(2.0, 4.0)
+
+    def sprite(self, name, closed=False, state=()):
+        key = (name, closed, state)
+        if key not in self.cache:
+            lay = layer(lambda d: self.draw(d, closed=closed, **dict(state)), parts={name})
+            bb = lay.getbbox()
+            spr = None
+            if bb:
+                spr = lay.crop(bb)
+                spr = (grade_rgba(spr) if self.grade else spr).convert("RGBa")
+                spr = (spr, bb[:2])
+            self.cache[key] = spr
+        return self.cache[key]
+
+    def paste(self, img, t, scared=None, G=None, **state):
+        sc = self.scared if scared is None else scared
+        s, ph = self.s, self.ph
+        nx, ny = self.neck
+        bx, by = self.base
+        tau = 2 * math.pi
+        b = (self.breath * 1.5 if sc else self.breath) * math.sin(tau * t / (2.3 if sc else 3.6) + ph)
+        sway = 0.006 * math.sin(tau * t / 2.9 + 1.3 * ph)                      # clothes sway (hem moves)
+        body = m_shear(sway, ny) @ m_scale(1 + 0.4 * b, 1 + b, bx, by)
+        nn = body @ np.array([nx, ny, 1.0])
+        lift = m_move(nn[0] - nx, nn[1] - ny)                                  # head rides on the chest
+        tl = self.tilt * (0.65 * math.sin(tau * t / 5.1 + ph) + 0.35 * math.sin(tau * t / 2.3 + 2 * ph))
+        head = lift @ m_rot(tl, nx, ny)
+        hair = lift @ m_rot(tl + 1.1 * math.sin(tau * t / 2.9 + ph - 0.9), nx, ny)   # hair trails the head
+        arms = body
+        hand = head
+        if sc:
+            jx, jy = tremble(t, self.seed, 2.6 * s)
+            hx, hy = tremble(t, self.seed + 99, 0.7 * s)
+            arms = m_move(jx, jy) @ body
+            head = m_move(hx, hy) @ head
+            hair = m_move(hx, hy) @ hair
+            hand = m_move(jx, jy) @ head
+        closed = any(b0 <= t < b0 + 0.13 for b0 in self.blinks)
+        G = np.eye(3) if G is None else G
+        st = tuple(sorted(state.items()))
+        mats = {"hairback": hair, "body": body, "arms": arms, "head": head, "phonearm": hand}
+        for name in self.order:
+            spr = self.sprite(name, closed and name == "head", st if name == "head" else ())
+            if spr:
+                paste_affine(img, spr[0], spr[1], G @ mats[name])
 
 
 def blink_times(dur, seed):
@@ -2399,15 +2636,19 @@ def draw_maya_back(d, cx, cy, s=1.0):
 
     def R(x0, y0, x1, y1):
         return (cx + x0 * S, cy + y0 * S, cx + x1 * S, cy + y1 * S)
+    d.part("body")
     d.rect(R(-160, 100, 160, 700), POLO, r=90 * S)
     d.rect(R(-34, 60, 34, 126), M_SKIN_D)
+    d.part("head")
     d.circ(*P(0, 0), 100 * S, M_HAIR)
     for x, y, r in ((0, -150, 98), (-74, -118, 62), (74, -118, 62), (-44, -206, 58), (44, -206, 58), (0, -222, 62)):
         d.circ(*P(x, y), r * S, M_HAIR)
     d.rect(R(-62, -116, 62, -96), POLO_D, r=10 * S)
     for sx in (-1, 1):
+        d.part("arms")
         d.ell(R(sx * 128 - 58 if sx > 0 else -190, 110, sx * 128 + 58 if sx < 0 else 190, 260), POLO)
         d.line([P(sx * 165, 200), P(sx * 190, 420)], M_SKIN, 50 * S)
+        d.part("head")
         d.circ(*P(sx * 92, 14), 21 * S, M_SKIN_D)
 
 
@@ -2449,6 +2690,7 @@ def maya_ear(d, cx, cy, s=1.0, eyes="normal", look=(0, 0), mouth="flat"):
 
     def P(x, y):
         return (cx + x * S, cy + y * S)
+    d.part("phonearm")                                   # arm + phone move with her head, shake when scared
     d.ell((cx + 70 * S, cy + 110 * S, cx + 188 * S, cy + 250 * S), POLO)
     d.line([P(150, 200), P(190, 330), P(118, 70)], M_SKIN, 48 * S)
     d.poly([P(70, -60), P(122, -54), P(132, 100), P(80, 106)], (30, 30, 38))
@@ -2457,18 +2699,18 @@ def maya_ear(d, cx, cy, s=1.0, eyes="normal", look=(0, 0), mouth="flat"):
 
 
 def calling_setup(sc):
-    m = layer(lambda d: maya_ear(d, 680, TOP_Y - 330, eyes="normal", look=(-0.6, 0.2)))
-    back = interior_back()
-    back.paste(m, (0, 0), m)
-    c = counter_front()
-    back.paste(c, (0, 0), c)
-    base = fluoro_grade(back)
-    return {"base": base, "focus": (420, 760), "screens": [phone_frame_img(call_screen(s), 0.5)
-                                                           for s in ("calling", "calling.", "calling..", "calling...")]}
+    cy = TOP_Y - 330
+    rig = Rig(lambda d, closed=False: maya_ear(d, 680, cy, eyes="closed" if closed else "normal", look=(-0.6, 0.2)),
+              neck=(680, cy + 80), base=(680, cy + 560), seed=21, grade=True)
+    return {"back": fluoro_grade(interior_back()), "front": grade_rgba(counter_front()), "rig": rig,
+            "focus": (420, 760), "screens": [phone_frame_img(call_screen(s), 0.5)
+                                             for s in ("calling", "calling.", "calling..", "calling...")]}
 
 
 def calling_frame(st, sc, t, f):
-    img = st["base"].copy()
+    img = st["back"].copy()
+    st["rig"].paste(img, t)
+    img.paste(st["front"], (0, 0), st["front"])
     sp = st["screens"][int(t * 3) % 4]
     k = min(1, t / 0.35)
     e = 1 - (1 - k) ** 3
@@ -2529,7 +2771,13 @@ def callscreen_setup(sc):
     hand = layer(lambda d: [d.rect((80, y, 160, y + 90), M_SKIN, r=40) for y in (1020, 1130, 1240)]
                  + [d.rect((920, 1100, 1000, 1200), M_SKIN, r=40)])
     return {"back": back, "hand": hand, "t_ans": sc.cue(v.get("answer"), -1) if v.get("answer") else -1.0,
-            "timer0": v.get("timer0", 0), "cache": {}, "focus": (540, 760)}
+            "timer0": v.get("timer0", 0), "cache": {}, "focus": (540, 760), "seed": 30 + sc.idx}
+
+
+def held(t, seed, amp=2.4):
+    """Offset for a phone held in shaking hands: slow breathing bob + tremble."""
+    jx, jy = tremble(t, seed, amp)
+    return int(round(jx)), int(round(jy + 5 * math.sin(2 * math.pi * t / 3.3 + seed)))
 
 
 def callscreen_frame(st, sc, t, f):
@@ -2542,20 +2790,24 @@ def callscreen_frame(st, sc, t, f):
     if status not in st["cache"]:
         st["cache"][status] = phone_frame_img(call_screen(status), 0.95)
     sp = st["cache"][status]
-    img.paste(sp, (int(540 - sp.width / 2), 170), sp)
-    img.paste(st["hand"], (0, 0), st["hand"])
+    ox, oy = held(t, st["seed"])
+    img.paste(sp, (int(540 - sp.width / 2) + ox, 170 + oy), sp)
+    img.paste(st["hand"], (ox, oy), st["hand"])
     return img
 
 
 def faceclose_setup(sc):
     back = darken(blur(store_scene(), 16), 0.8)
-    m = layer(lambda d: maya_ear(d, 520, 860, 2.0, eyes="wide", look=(-0.3, 0), mouth="o"))
-    back.paste(m, (0, 0), m)
-    return {"base": fluoro_grade(back), "focus": (500, 800)}
+    rig = Rig(lambda d, closed=False: maya_ear(d, 520, 860, 2.0, eyes="closed" if closed else "wide",
+                                               look=(-0.3, 0), mouth="o"),
+              neck=(520, 860 + 160), base=(520, 860 + 1120), s=2.0, seed=22, scared=True, grade=True, breath=0.009)
+    return {"base": fluoro_grade(back), "rig": rig, "focus": (500, 800)}
 
 
 def faceclose_frame(st, sc, t, f):
-    return st["base"].copy()
+    img = st["base"].copy()
+    st["rig"].paste(img, t)
+    return img
 
 
 def cracks(seed, box, n=7):
@@ -2586,7 +2838,8 @@ def frostdoor_setup(sc):
     for pts in cracks(2, (404, 444, 676, 696), 9):
         d.line(pts, fill=(255, 255, 255), width=4, joint="curve")
         d.line(pts, fill=(150, 190, 210), width=1)
-    maya = layer(lambda d: draw_maya_back(d, 320, 1250, 1.6))
+    maya = Rig(lambda d, closed=False: draw_maya_back(d, 320, 1250, 1.6), neck=(320, 1250 + 128),
+               base=(320, 1250 + 1120), s=1.6, seed=23, scared=True, order=("body", "head", "arms"), blink=False)
     return {"base": base, "cracked": cr, "maya": maya, "t_th": sc.cue(sc.visual.get("thud"), 0.2),
             "focus": (540, 600)}
 
@@ -2595,9 +2848,8 @@ def frostdoor_frame(st, sc, t, f):
     img = (st["cracked"] if t >= st["t_th"] else st["base"]).copy()
     p = min(1, t / sc.dur)
     s = 0.85 + 0.25 * p                                          # backing away toward us
-    sp = st["maya"]
-    sm = sp.resize((int(W * s), int(H * s)), Image.BILINEAR)
-    img.paste(sm, (int(320 - 320 * s - 40 * p), int(1250 - 1250 * s + 120 * p)), sm)
+    G = m_move(320 - 320 * s - 40 * p, 1250 - 1250 * s + 120 * p) @ _M(a=s, e=s)
+    st["maya"].paste(img, t, G=G)
     return img
 
 
@@ -2667,25 +2919,27 @@ def banner(name, text):
 def lockscreen_setup(sc):
     back = darken(blur(store_scene(), 24), 0.45)
     ph = phone_frame_img(lock_screen(), 0.95)
-    back.paste(ph, (int(540 - ph.width / 2), 170), ph)
     hand = layer(lambda d: [d.rect((80, y, 160, y + 90), M_SKIN, r=40) for y in (1020, 1130, 1240)]
                  + [d.rect((920, 1100, 1000, 1200), M_SKIN, r=40)])
-    back.paste(hand, (0, 0), hand)
-    return {"base": back, "banner": banner("Unknown Number", "that's not rick."),
-            "t_b": sc.cue(sc.visual.get("at"), 1.0), "focus": (540, 700)}
+    return {"base": back, "phone": ph, "hand": hand, "banner": banner("Unknown Number", "that's not rick."),
+            "t_b": sc.cue(sc.visual.get("at"), 1.0), "focus": (540, 700), "seed": 30 + sc.idx}
 
 
 def lockscreen_frame(st, sc, t, f):
     img = st["base"].copy()
+    ox, oy = held(t, st["seed"], 1.6 if t < st["t_b"] else 2.6)
+    ph = st["phone"]
+    img.paste(ph, (int(540 - ph.width / 2) + ox, 170 + oy), ph)
     k = t - st["t_b"]
     if k > 0:
         e = 1 - (1 - min(1, k / 0.35)) ** 3
         b = st["banner"]
-        img.paste(b, (int(540 - b.width / 2), int(700 + 120 * e - 120)), b)
+        img.paste(b, (int(540 - b.width / 2) + ox, int(700 + 120 * e - 120) + oy), b)
+    img.paste(st["hand"], (ox, oy), st["hand"])
     return img
 
 
-def draw_rick_front(d, cx, cy, s=1.0, mouth=0.0):
+def draw_rick_front(d, cx, cy, s=1.0, mouth=0.0, closed=False):
     S = s
 
     def P(x, y):
@@ -2693,15 +2947,21 @@ def draw_rick_front(d, cx, cy, s=1.0, mouth=0.0):
 
     def R(x0, y0, x1, y1):
         return (cx + x0 * S, cy + y0 * S, cx + x1 * S, cy + y1 * S)
+    d.part("body")
     d.rect(R(-180, 120, 180, 600), (84, 62, 44), r=80 * S)                       # jacket, frosted
     d.poly([P(-60, 110), P(0, 170), P(60, 110), P(40, 260), P(-40, 260)], (60, 44, 30))
     d.rect(R(-44, 70, 44, 140), RICK_PALE_D)
+    d.part("head")
     for sx in (-1, 1):
         d.circ(*P(sx * 104, 6), 26 * S, RICK_PALE_D)
     d.circ(*P(0, 0), 106 * S, RICK_PALE)
     d.ell(R(-90, -96, 90, -40), (226, 236, 240))                                 # pressed forehead
     d.ell(R(-34, 0, 34, 54), (226, 236, 240))                                    # flattened nose
     for ex in (-42, 42):
+        if closed:                                                               # blink
+            d.arc(R(ex - 24, -34, ex + 24, 2), 20, 160, INK, 5 * S)
+            d.line([P(ex - 26, -50), P(ex + 22, -58 if ex < 0 else -50)], (140, 130, 130), 7 * S)
+            continue
         d.ell(R(ex - 24, -34, ex + 24, 6), (245, 248, 250))
         d.circ(*P(ex, -14), 8 * S, INK)
         d.arc(R(ex - 26, 2, ex + 26, 26), 20, 160, RICK_PALE_D, 4 * S)
@@ -2714,12 +2974,15 @@ def draw_rick_front(d, cx, cy, s=1.0, mouth=0.0):
             d.circ(*P(x, y), 4 * S, (240, 250, 255, 140))                        # frost specks
 
 
-def glass_base(face_s, cx, cy, hand=True, mouth=0.0):
+def glass_parts(face_s, cx, cy, hand=True, seed=40):
+    """Background, Rick (rigged: breathing, blinking, trembling), his hand on the glass, glare."""
     img, d = canvas()
     d.grad((0, 0, W, H), (20, 34, 46), (6, 12, 20))
-    img = down(img)
-    lay = layer(lambda d: draw_rick_front(d, cx, cy, face_s, mouth))
-    img.paste(lay, (0, 0), lay)
+    bg = down(img)
+    rig = Rig(lambda d, closed=False, mouth=0.0: draw_rick_front(d, cx, cy, face_s, mouth, closed),
+              neck=(cx, cy + 90 * face_s), base=(cx, cy + 600 * face_s), s=min(face_s, 2.5), seed=seed,
+              scared=True, order=("body", "head"), breath=0.012 if face_s < 3 else 0.005, tilt=0.8)
+    hl = None
     if hand:
         def hf(d):
             ox, oy = 120, 130
@@ -2730,12 +2993,20 @@ def glass_base(face_s, cx, cy, hand=True, mouth=0.0):
             for fx, fy in ((694 + ox, 834 + oy), (746 + ox, 794 + oy), (800 + ox, 804 + oy), (852 + ox, 840 + oy)):
                 d.ell((fx + 6, fy + 6, fx + 40, fy + 40), (240, 246, 248))
         hl = layer(hf)
-        img.paste(hl, (0, 0), hl)
     gl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(gl)
     for x in (100, 520):
         gd.polygon([(x, H), (x + 90, H), (x + 420, 0), (x + 330, 0)], fill=(255, 255, 255, 18))
-    img.paste(gl, (0, 0), gl)
+    return {"bg": bg, "rig": rig, "hand": hl, "glare": gl, "seed": seed}
+
+
+def glass_image(gp, t, mouth=0.0):
+    img = gp["bg"].copy()
+    gp["rig"].paste(img, t, mouth=mouth)
+    if gp["hand"] is not None:
+        jx, jy = tremble(t, gp["seed"] + 5, 2.2)                  # his hand shakes against the glass
+        img.paste(gp["hand"], (int(round(jx)), int(round(jy))), gp["hand"])
+    img.paste(gp["glare"], (0, 0), gp["glare"])
     return img
 
 
@@ -2760,7 +3031,7 @@ def window_frame_layer():
 
 
 def glass_setup(sc):
-    clear = glass_base(2.5, 540, 820)
+    clear = glass_parts(2.5, 540, 820)
     frost = frost_sheet(3)
     frame = window_frame_layer()
     frost_edges(frame, (110, 320, 970, 1400), 12, 2.0)
@@ -2775,33 +3046,73 @@ def glass_frame(st, sc, t, f):
     if r > 0:
         ImageDraw.Draw(m).ellipse((640 - r, 940 - r * 1.1, 640 + r, 940 + r * 1.1), fill=0)
         m = m.filter(ImageFilter.GaussianBlur(28))
-    img = Image.composite(st["frost"], st["clear"], m)
+    img = Image.composite(st["frost"], glass_image(st["clear"], t), m)
     img.paste(st["frame"], (0, 0), st["frame"])
     return img
 
 
 def mouthing_setup(sc):
-    frames = [glass_base(4.4, 540, 640, hand=False, mouth=m) for m in (0.0, 0.5, 1.0)]
+    gp = glass_parts(4.4, 540, 640, hand=False, seed=41)
     vig = Image.new("L", (W, H), 0)
     ImageDraw.Draw(vig).ellipse((-120, 80, W + 120, 1700), fill=255)
     vig = vig.filter(ImageFilter.GaussianBlur(90))
     frost = frost_sheet(5)
-    frames = [Image.composite(fr, frost, vig) for fr in frames]
     help_t = sc.cue("help", 2.0)
-    return {"frames": frames, "help": help_t, "focus": (540, 700)}
+    return {"gp": gp, "vig": vig, "frost": frost, "help": help_t, "focus": (540, 700)}
 
 
 def mouthing_frame(st, sc, t, f):
     # mouths "help me" over and over, slow and wide
     k = (t - 0.2) % 1.6
     m = 0 if k > 1.2 else (2 if 0.15 < k < 0.45 or 0.75 < k < 1.0 else 1)
-    return st["frames"][m].copy()
+    return Image.composite(glass_image(st["gp"], t, mouth=(0.0, 0.5, 1.0)[m]), st["frost"], st["vig"])
+
+
+# ---------------------------------------------------------------- recap flash (previous part's cliffhanger)
+def recap_setup(sc):
+    v = sc.visual
+    raw = subprocess.run([FFMPEG, "-v", "error", "-ss", str(v["at"]), "-i", os.path.join(HERE, v["video"]),
+                          "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                         capture_output=True, check=True).stdout
+    base = Image.open(io.BytesIO(raw)).convert("RGB").resize((W, H), Image.LANCZOS)
+    scan = Image.new("L", (W, H), 0)
+    sd = ImageDraw.Draw(scan)
+    for y in range(0, H, 4):
+        sd.line([(0, y), (W, y)], fill=90, width=1)
+    rng = np.random.default_rng(9)
+    noise = [Image.fromarray((rng.random((H // 2, W // 2)) * 255).astype(np.uint8)).resize((W, H)).convert("RGB")
+             for _ in range(3)]
+    return {"base": base, "scan": scan, "noise": noise, "focus": (W / 2, H / 2),
+            "label": render_markup("[PREVIOUSLY...]", 66, 900, stroke=10)}
+
+
+def recap_frame(st, sc, t, f):
+    rng = random.Random(f * 7 + 3)
+    amt = 1.0 if f < 4 or f >= sc.n - 3 else (1.0 if rng.random() < 0.3 else 0.45)
+    r, g, b = st["base"].split()
+    dx = int(rng.uniform(8, 34) * amt)
+    img = Image.merge("RGB", (ImageChops.offset(r, dx, 0), g, ImageChops.offset(b, -dx, rng.randint(-6, 6))))
+    for _ in range(int(3 + 6 * amt)):                             # horizontal tears
+        y0, hgt = rng.randrange(0, H - 40), rng.randint(12, 150)
+        img.paste(img.crop((0, y0, W, y0 + hgt)), (int(rng.uniform(-130, 130) * amt), y0))
+    if rng.random() < 0.25 * amt:                                 # frame roll
+        img = ImageChops.offset(img, 0, rng.choice((-1, 1)) * rng.randint(30, 90))
+    img = Image.blend(img, st["noise"][f % 3], 0.10 + 0.08 * amt)
+    img = Image.blend(img, Image.new("RGB", (W, H), RED), 0.10)
+    img.paste(BLACK, (0, 0, W, H), st["scan"])
+    if f < 2:
+        img = Image.blend(img, Image.new("RGB", (W, H), WHITE), 0.5 - 0.25 * f)
+    lb = st["label"]
+    jx, jy = (rng.randint(-10, 10), rng.randint(-4, 4)) if amt > 0.5 else (0, 0)
+    img.paste(lb, (int(W / 2 - lb.width / 2) + jx, 300 + jy), lb)
+    return img
 
 
 # =====================================================================
 #  PIPELINE
 # =====================================================================
 KINDS = {  # setup, frame, zoom_end
+    "recap": (recap_setup, recap_frame, 1.06),
     "exterior": (exterior_setup, exterior_frame, 1.08),
     "rick": (rick_setup, rick_frame, 1.07),
     "note": (note_setup, note_frame, 1.12),
@@ -2993,7 +3304,7 @@ def render(scenes, write_frame=None, preview_only=False):
                     out.paste(img, (int(dx * amp), int(dy * amp)))
                     img = out
             g = gf + f
-            if g < 8:
+            if g < 8 and scenes[0].visual["kind"] != "recap":    # the recap flash cuts in hard
                 img = Image.blend(black, img, (g + 1) / 9)
             fo = sc.cfg.get("fade_out", 0)
             if fo and t > sc.dur - fo:
@@ -3185,10 +3496,59 @@ def synth_audio(scenes, path):
         x = tt(0.16)
         return (np.sin(2 * np.pi * 880 * x) * (x < 0.07) + np.sin(2 * np.pi * 1320 * x) * (x >= 0.07)) * np.exp(-x * 18)
 
+    def heartbeat():                                      # lub-dub
+        x = tt(0.5)
+
+        def thump(x0, amp):
+            y = np.clip(x - x0, 0, None)
+            tone = (np.sin(2 * np.pi * (60 - 14 * y) * y) + 0.55 * np.sin(2 * np.pi * 120 * y)
+                    + 0.25 * np.sin(2 * np.pi * 180 * y))
+            return amp * tone * np.exp(-y * 26) * np.minimum(1, y / 0.004) * (x >= x0)
+        return thump(0, 1.0) + thump(0.15, 0.7) + lowpass(rng.standard_normal(len(x)), 8) * np.exp(-x * 70) * 0.12
+
+    def heartbeat_span(a, b):                             # speeds up from ~68 to ~150 bpm, last beat just before b
+        times, x = [], a
+        while x < b - 0.12:
+            times.append(x)
+            p = (x - a) / max(0.1, b - a)
+            x += 60 / (68 + 82 * p ** 1.2)
+        for k, tb in enumerate(times):
+            add(heartbeat(), tb, 0.45 + 0.35 * k / max(1, len(times) - 1))
+
+    # ---- tension music bed: slow minor progression, pulsing low notes (very quiet, under everything)
+    if MUSIC_LEVEL > 0:
+        beat = 60 / MUSIC_BPM
+        bar = 4 * beat
+        prog = [(55.00, (110.00, 130.81, 164.81)),        # Am
+                (43.65, (87.31, 110.00, 130.81)),         # F
+                (36.71, (73.42, 87.31, 110.00)),          # Dm
+                (41.20, (82.41, 103.83, 123.47))]         # E
+        ci = (t // (2 * bar)).astype(int) % 4
+        root = np.array([q[0] for q in prog])[ci]
+        ph = 2 * np.pi * np.cumsum(root) / SR
+        step = beat / 2
+        k = (t % step) / step
+        acc = np.where(((t // step) % 2) == 0, 1.0, 0.55)
+        env = np.exp(-k * 5.0) * acc * np.minimum(1, k * step / 0.01)
+        bass = (np.sin(ph) + 0.5 * np.sin(2 * ph) + 0.2 * np.sin(3 * ph)) * env
+        pad = np.zeros(N)
+        for j in range(3):
+            fj = np.array([q[1][j] for q in prog])[ci]
+            for det in (0.997, 1.003):
+                pad += np.sin(2 * np.pi * np.cumsum(fj * det) / SR + j)
+        pos = t % (2 * bar)
+        edge = np.minimum(1, np.minimum(pos, 2 * bar - pos) / 0.25)
+        pad = lowpass(pad / 6 * (0.55 + 0.45 * np.sin(2 * np.pi * t / (2 * bar) - np.pi / 2)) * edge, 12)
+        mus = 0.7 * bass + 0.45 * pad
+        mus = mus / max(1e-6, np.abs(mus).max())
+        out += MUSIC_LEVEL * mus * master * level("music", lambda sc: 0.0 if sc.visual["kind"] == "recap" else 1.0)
+
     for sc in scenes:
         for ts, typ, arg in scene_events(sc):
             at = sc.start + ts
-            if typ == "ringback":
+            if typ == "heartbeat":
+                heartbeat_span(at, sc.start + arg)
+            elif typ == "ringback":
                 ringback_span(at, sc.start + arg)
             elif typ == "ringtone":
                 ringtone_span(at, sc.start + arg)
